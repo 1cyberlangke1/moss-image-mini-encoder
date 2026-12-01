@@ -1,27 +1,24 @@
-"""Wikidata 实体抓取：拿「能在提示词里写出名字、且有具体形象」的实体清单喵。
+"""Wikidata 实体抓取：给提示词提供「有名字、有视觉形象」的实体清单喵。
 
-类型不猜：`ROOT_TYPES` 里的 QID 全部来自锚点实测（蜜雪冰城/星巴克/麦当劳/
-可口可乐/瑞幸/肯德基/耐克/苹果/米老鼠/皮卡丘/任天堂），
-每个 QID 都至少被一个锚点的 P31 直接命中喵。
+机制（两步法）：
+    1) 按 QID 区间分片扫 P31，只取 (qid, sitelinks)，带索引查询、不排序、不带 label；
+       —— 避免 ORDER BY + label 把 WDQS 压到 504 的深分页喵。
+    2) 用 VALUES 批量取名字，中文优先、英文兜底，最后转简体喵。
+每片扫完立即落盘并写进度，中断后从断点续，不重扫前面的片喵。
 
-刻意**不用**这三个宽类型，实测会把没视觉形象的东西全带进来喵：
-- Q43229 组织：连「联合国」都进来
-- Q891723 上市公司：和「企业」重复，覆盖不增反降
-- Q167270 商标：把「星球大战」这类作品名混成品牌
-
-名字走 label 服务而不是 rdfs:label：`rdfs:label FILTER(LANG="zh")` 返回的是
-繁体（蘋果公司、星際大戰），而 label 服务会按 `zh-hans,zh,en` 取第一个存在的喵。
-
-输入: 无（联网走代理）
+输入: 无（联网；Kaggle notebook 里 proxy 传空）
 输出: jsonl，每行 {qid, name, sitelinks, type, root}
-预期: 断点可续（按已抓 QID 去重）；按类型 + OFFSET 分页，单片失败重试喵
+预期: 同一 QID 跨类型只写一次；瞬时错误无限重试（退避封顶），不算次数；
+      非瞬时错误立即抛；Ctrl-C 不吞喵。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import random
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -29,15 +26,12 @@ from pathlib import Path
 ENDPOINT = "https://query.wikidata.org/sparql"
 UA = "moss-image-mini-encoder/0.1 (dataset preparation)"
 DEFAULT_PROXY = "http://127.0.0.1:7890"
-PAGE = 5000
-# 企业类实例量是品牌类的几十倍，带 ORDER BY 查询会直接超时（实测 HTTPError）喵。
-# 单独给它更小的页，并且不排序——代价是分页顺序不保证稳定，靠 seen 去重兜底喵。
-PAGE_OVERRIDE = {"Q4830453": 5000}
-NO_ORDER = {"Q4830453"}
-# 企业类里大量是没有中文/英文名的空壳条目，给个极低门槛压掉噪声喵。
-MIN_SITELINKS = {"Q4830453": 1}
 
-# 全部来自锚点实测（见 tmp/anchor_cover.py 的输出），不是凭印象写的喵。
+QID_STEP = 5_000_000
+LABEL_BATCH = 400
+MAX_EMPTY_SLICES = 3
+
+# 只收锚点实测过的类型：每个 QID 至少被一个锚点的 P31 直接命中喵。
 ROOT_TYPES: dict[str, str] = {
     "Q431289": "品牌",
     "Q4830453": "企业",
@@ -48,16 +42,17 @@ ROOT_TYPES: dict[str, str] = {
     "Q76220181": "冰淇淋连锁店",
     "Q114392939": "饮料品牌",
 }
+# 企业类里大量没有中文/英文名的空壳条目，抬高门槛压噪声喵。
+MIN_SITELINKS = {"Q4830453": 1}
+
+# 瞬时错误：网关抖动/限流/服务端忙，重试有意义；400 等是请求错，立即抛喵。
+TRANSIENT_HTTP = frozenset({408, 429, 500, 502, 503, 504})
+BASE_WAIT = 5
+MAX_WAIT = 60
 
 
 def _to_simplified(name: str) -> str:
-    """把繁体名转成简体喵。
-
-    输入: name 实体名
-    输出: 简体名；没装 zhconv 时原样返回
-    预期: label 服务在 zh-hans 缺失时会回退到 zh（繁体），
-          实测「三菱電機」「蘋果公司」就是这么来的，所以本地补一道喵
-    """
+    """繁体名转简体；没装 zhconv 时原样返回喵。"""
     try:
         from zhconv import convert
     except ImportError:
@@ -72,117 +67,96 @@ def _opener(proxy: str) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(*handlers)
 
 
-def sparql(session: urllib.request.OpenerDirector, query: str, timeout: int = 130) -> list[dict]:
-    """POST 一条 SPARQL，返回 bindings 列表喵。
+def _is_transient(exc: Exception) -> bool:
+    """判断异常是否值得重试喵。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in TRANSIENT_HTTP
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError)):
+        return True
+    return False
 
-    输入: session、query、timeout 秒
-    输出: [{"item": "http://.../Q1", "name": "...", ...}]
-    预期: 失败抛异常，由调用方重试
+
+def sparql(
+    session: urllib.request.OpenerDirector,
+    query: str,
+    label: str = "",
+    timeout: int = 180,
+) -> list[dict]:
+    """POST 一条 SPARQL，瞬时错误无限重试，返回 bindings 列表喵。
+
+    输入: session、query、label 日志前缀、timeout 单次超时秒
+    输出: [{"item": "...", "name": "...", ...}]
+    预期: 408/429/5xx 与连接/超时/JSON 错无限重试，指数退避封顶 60s 加抖动；
+          400 等非瞬时错立即抛；Ctrl-C 不吞喵。
     """
     body = urllib.parse.urlencode({"query": query, "format": "json"}).encode()
     req = urllib.request.Request(
         ENDPOINT, data=body,
         headers={"User-Agent": UA, "Accept": "application/sparql-results+json"},
     )
-    with session.open(req, timeout=timeout) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    return [{k: v.get("value") for k, v in row.items()}
-            for row in payload["results"]["bindings"]]
-
-
-def page_query(type_qid: str, offset: int, limit: int) -> str:
-    """按类型取一页实例，名字用 label 服务（简体优先）喵。
-
-    输入: type_qid 类型；offset 偏移；limit 页大小
-    输出: SPARQL 字符串
-    预期: 小类型带 ORDER BY 保证分页稳定；企业类不排序，避免超时
-    """
-    order = "" if type_qid in NO_ORDER else "ORDER BY ?item"
-    floor = MIN_SITELINKS.get(type_qid, 0)
-    floor_clause = f"FILTER(?n >= {floor})" if floor else ""
-    return f"""
-SELECT ?item ?name ?n WHERE {{
-  ?item wdt:P31 wd:{type_qid} .
-  ?item wikibase:sitelinks ?n .
-  {floor_clause}
-  SERVICE wikibase:label {{
-    bd:serviceParam wikibase:language "zh-hans,zh,en".
-    ?item rdfs:label ?name .
-  }}
-}}
-{order}
-LIMIT {limit} OFFSET {offset}
-"""
-
-
-QID_STEP = 5_000_000
-LABEL_BATCH = 400
-# 连续这么多片为空就认为扫到底了：QID 上限不写死，避免硬编码到 1.5 亿后漏掉尾部喵
-MAX_EMPTY_SLICES = 3
-ID_CACHE = Path("dataset/wikidata/enterprise_ids.jsonl")
+    attempt = 0
+    while True:
+        try:
+            with session.open(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            return [{k: v.get("value") for k, v in row.items()}
+                    for row in payload["results"]["bindings"]]
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            if not _is_transient(exc):
+                raise
+            attempt += 1
+            detail = getattr(exc, "code", "")
+            wait = min(BASE_WAIT * (2 ** min(attempt - 1, 6)), MAX_WAIT)
+            jitter = random.uniform(0, 1)
+            print(f"  [{label or 'sparql'}] 第 {attempt} 次失败 "
+                  f"{type(exc).__name__} {detail}，{wait + jitter:.1f}s 后重试",
+                  flush=True)
+            time.sleep(wait + jitter)
 
 
 def fetch_qids(
     session: urllib.request.OpenerDirector,
     type_qid: str,
     min_sitelinks: int,
-    retries: int = 12,
-    cache: Path | None = None,
+    cache: Path,
     max_empty: int = MAX_EMPTY_SLICES,
 ) -> list[tuple[str, int]]:
-    """按 QID 区间分片，只取 `(qid, sitelinks)`，不带名字喵。
+    """按 QID 区间分片，只取 (qid, sitelinks)，不带名字喵。
 
-    输入: session、type_qid、min_sitelinks 下限、retries、
-          cache 缓存文件（存在就直接读，不重扫）、
-          max_empty 连续多少片为空就停
+    输入: session、type_qid、min_sitelinks 下限、cache 落盘路径、max_empty 连续空片上限
     输出: [(qid, sitelinks), ...]
-    预期: 不写死上限，扫到连续空片为止；失败重试不跳过喵
-
-    Notes:
-        两个设计点都是给「永远 20 分钟」这个问题修的喵：
-        1. 上限不硬编码成 1.5 亿，改成连续空片判定；
-        2. 结果落盘，补缺口时直接读缓存，不再重扫 30 片喵。
-
-        为什么不带 label：`ORDER BY` + `OPTIONAL rdfs:label` 会把 WDQS 压到
-        504（实测企业类必崩）。拆成两步后，这一步只做带索引的 P31 扫描喵。
+    预期: 每片扫完立即落盘并写 .progress，中断后从 next_lo 续；
+          内存去重防止进程在「写完数据、没写进度」间被杀导致重复追加喵。
     """
     floor = f"FILTER(?n >= {min_sitelinks})" if min_sitelinks else ""
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    progress_path = cache.with_suffix(".progress")
     found: list[tuple[str, int]] = []
-    empty_streak = 0
     lo = 0
-
-    # 增量落盘：每片扫完就写，进程被杀也不会丢掉已扫的片喵。
-    # 进度文件记录「下一片从哪个 QID 开始」和「是否已扫完」，续跑直接从断点接。
-    progress_path = None
-    if cache is not None:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        progress_path = cache.with_suffix(".progress")
-        if cache.is_file():
-            with cache.open("r", encoding="utf-8") as fp:
-                for line in fp:
-                    row = json.loads(line)
-                    found.append((row["qid"], row["sitelinks"]))
-            if not progress_path.is_file():
-                # 旧格式缓存（没有 progress）：旧代码是一次性写完整个文件的，
-                # 这种情况必须当成已完成直接返回；否则会从 0 重扫并逐片追加，
-                # 缓存直接翻倍——实测把 138,366 写成了 276,731喵
-                print(f"  读到旧格式完整缓存 {len(found):,} 个 -> {cache}", flush=True)
-                return found
-            done = False
-            resume_from = 0
+    if cache.is_file():
+        with cache.open("r", encoding="utf-8") as fp:
+            for line in fp:
+                row = json.loads(line)
+                found.append((row["qid"], row["sitelinks"]))
+        if progress_path.is_file():
             try:
                 meta = json.loads(progress_path.read_text(encoding="utf-8"))
-                done = bool(meta.get("done"))
-                resume_from = int(meta.get("next_lo", 0))
+                if meta.get("done"):
+                    print(f"  [{type_qid}] 读到完整 ID 缓存 {len(found):,}", flush=True)
+                    return found
+                lo = int(meta.get("next_lo", 0))
+                print(f"  [{type_qid}] 读到部分缓存 {len(found):,}，从 QID={lo:,} 续扫", flush=True)
             except Exception:
-                done = False
-            if done:
-                print(f"  读到完整 ID 缓存 {len(found):,} 个 -> {cache}", flush=True)
-                return found
-            lo = resume_from
-            print(f"  读到部分 ID 缓存 {len(found):,} 个，从 QID={lo:,} 续扫", flush=True)
+                lo = 0
+        else:
+            # 旧格式缓存（无 progress）视为完整，避免从 0 重扫导致缓存翻倍喵
+            print(f"  [{type_qid}] 读到旧格式完整缓存 {len(found):,}", flush=True)
+            return found
 
-    known_qids: set[str] = {qid for qid, _ in found}
+    known = {qid for qid, _ in found}
+    empty_streak = 0
     while empty_streak < max_empty:
         hi = lo + QID_STEP
         query = f"""
@@ -194,63 +168,37 @@ SELECT ?item ?n WHERE {{
   FILTER(?qid >= {lo} && ?qid < {hi})
 }}
 """
-        rows = None
-        for attempt in range(1, retries + 1):
-            try:
-                rows = sparql(session, query, timeout=180)
-                break
-            except Exception as exc:
-                wait = min(5 * attempt, 60)
-                print(f"  [QID {lo:,}-{hi:,}] 第 {attempt} 次失败 "
-                      f"{type(exc).__name__} {getattr(exc, 'code', '')}，等 {wait}s",
-                      flush=True)
-                time.sleep(wait)
-        if rows is None:
-            raise RuntimeError(
-                f"{type_qid} 的 QID {lo}-{hi} 连续 {retries} 次失败；已拿到 {len(found)} 条"
-            )
+        rows = sparql(session, query, label=f"QID {lo:,}-{hi:,}")
         slice_rows = [(row["item"].rsplit("/", 1)[-1], int(row["n"])) for row in rows]
-        # 内存去重：进程若在「写完数据、还没写 progress」之间被杀，
-        # 下次会重扫该片；这里挡住重复追加，避免缓存再一次翻倍喵
-        fresh_rows = [(qid, sits) for qid, sits in slice_rows if qid not in known_qids]
-        known_qids.update(qid for qid, _ in fresh_rows)
-        found.extend(fresh_rows)
-        if rows:
-            empty_streak = 0
-            print(f"  [QID {lo:,}-{hi:,}] +{len(rows)} 累计 {len(found):,}", flush=True)
-        else:
-            empty_streak += 1
-            print(f"  [QID {lo:,}-{hi:,}] 空片 {empty_streak}/{max_empty}", flush=True)
+        fresh = [(qid, n) for qid, n in slice_rows if qid not in known]
+        known.update(qid for qid, _ in fresh)
+        found.extend(fresh)
+        empty_streak = 0 if rows else empty_streak + 1
+        print(f"  [{type_qid}] QID {lo:,}-{hi:,} +{len(fresh)} 累计 {len(found):,}", flush=True)
         lo += QID_STEP
-
-        # 每片立刻落盘，中断后从 lo 续扫，永不重扫前面的片喵
-        if cache is not None:
-            if fresh_rows:
-                with cache.open("a", encoding="utf-8") as fp:
-                    for qid, sits in fresh_rows:
-                        fp.write(json.dumps({"qid": qid, "sitelinks": sits}) + "\n")
-            progress_path.write_text(
-                json.dumps({"next_lo": lo, "done": False}) + "\n", encoding="utf-8"
-            )
-
-    if progress_path is not None:
+        if fresh:
+            with cache.open("a", encoding="utf-8") as fp:
+                for qid, n in fresh:
+                    fp.write(json.dumps({"qid": qid, "sitelinks": n}) + "\n")
         progress_path.write_text(
-            json.dumps({"next_lo": lo, "done": True}) + "\n", encoding="utf-8"
+            json.dumps({"next_lo": lo, "done": False}), encoding="utf-8"
         )
-        print(f"  ID 缓存完成 {len(found):,} 个 -> {cache}", flush=True)
+    progress_path.write_text(
+        json.dumps({"next_lo": lo, "done": True}), encoding="utf-8"
+    )
+    print(f"  [{type_qid}] ID 缓存完成 {len(found):,}", flush=True)
     return found
 
 
 def fetch_labels(
     session: urllib.request.OpenerDirector,
     qids: list[str],
-    retries: int = 12,
 ) -> dict[str, str]:
     """用 VALUES 批量取名字，中文优先、英文兜底，最后转简体喵。
 
     输入: session、qids
-    输出: {qid: name}，取不到的被略过
-    预期: 每批 LABEL_BATCH 个，失败重试不跳过
+    输出: {qid: name}，取不到的略过
+    预期: 每批 LABEL_BATCH 个，瞬时错误无限重试
     """
     names: dict[str, str] = {}
     for start in range(0, len(qids), LABEL_BATCH):
@@ -264,23 +212,9 @@ SELECT ?item ?zh ?en ?any WHERE {{
   OPTIONAL {{ ?item rdfs:label ?any }}
 }}
 """
-        rows = None
-        for attempt in range(1, retries + 1):
-            try:
-                rows = sparql(session, query, timeout=180)
-                break
-            except Exception as exc:
-                wait = min(5 * attempt, 60)
-                print(f"  [label {start}-{start + len(batch)}] 第 {attempt} 次失败 "
-                      f"{type(exc).__name__} {getattr(exc, 'code', '')}，等 {wait}s",
-                      flush=True)
-                time.sleep(wait)
-        if rows is None:
-            raise RuntimeError(f"label 批次 {start} 连续 {retries} 次失败")
+        rows = sparql(session, query, label=f"label {start}-{start + len(batch)}")
         for row in rows:
             qid = row["item"].rsplit("/", 1)[-1]
-            # 中文优先、英文次之、任意语言兜底：有些实体没有中/英文标签，
-            # 只留 zh/en 会让它们永远补不上，那不是重试能解决的喵
             name = row.get("zh") or row.get("en") or row.get("any") or ""
             name = _to_simplified(name.strip())
             if name and name != qid and qid not in names:
@@ -288,11 +222,14 @@ SELECT ?item ?zh ?en ?any WHERE {{
         if (start // LABEL_BATCH) % 20 == 0:
             print(f"  label 进度 {start + len(batch):,}/{len(qids):,}", flush=True)
     return names
-    """读出已抓到的 QID 集合，用于断点续抓喵。"""
+
+
+def already_done(out: Path) -> set[str]:
+    """读已抓 QID 集合，供去重喵。坏行跳过不中断。"""
     done: set[str] = set()
-    if not path.exists():
+    if not out.exists():
         return done
-    with path.open("r", encoding="utf-8") as fp:
+    with out.open("r", encoding="utf-8") as fp:
         for line in fp:
             try:
                 done.add(json.loads(line)["qid"])
@@ -301,145 +238,43 @@ SELECT ?item ?zh ?en ?any WHERE {{
     return done
 
 
-def count_entities(
-    session: urllib.request.OpenerDirector,
-    type_qid: str,
-    min_sitelinks: int = 0,
-    retries: int = 6,
-) -> int:
-    """数某类型下带中/英文标签的唯一实体数喵。
+def fetch(out: Path, proxy: str, progress: Path | None = None) -> int:
+    """抓全部类型，写 jsonl喵。
 
-    输入: session、type_qid、min_sitelinks 门槛、retries
-    输出: 唯一实体数
-    预期: 与抓取口径一致（同一 P31、同一 sitelinks 门槛、同样只算有名字的）
-
-    Notes:
-        **必须用 `COUNT(DISTINCT ?item)`**。一个实体同时有 zh 和 en 两个标签时，
-        `COUNT(?item)` 会把它数两次——实测重复系数 1.210，
-        把 106,909 数成了 126,918，直接导致我凭空造出两万条的缺口喵。
-    """
-    floor = f"FILTER(?n >= {min_sitelinks})" if min_sitelinks else ""
-    query = f"""
-SELECT (COUNT(DISTINCT ?item) AS ?c) WHERE {{
-  ?item wdt:P31 wd:{type_qid} .
-  ?item wikibase:sitelinks ?n .
-  {floor}
-  ?item rdfs:label ?x . FILTER(LANG(?x) IN ("zh", "en"))
-}}
-"""
-    for attempt in range(1, retries + 1):
-        try:
-            rows = sparql(session, query, timeout=300)
-            return int(rows[0]["c"])
-        except Exception as exc:
-            wait = min(10 * attempt, 60)
-            print(f"  [count {type_qid}] 第 {attempt} 次失败 "
-                  f"{type(exc).__name__} {getattr(exc, 'code', '')}，等 {wait}s",
-                  flush=True)
-            time.sleep(wait)
-    raise RuntimeError(f"{type_qid} 的 COUNT(DISTINCT) 连续 {retries} 次失败")
-
-
-def fetch_type(
-    session: urllib.request.OpenerDirector,
-    type_qid: str,
-    seen: set[str],
-    sink,
-    retries: int = 3,
-) -> int:
-    """抓一个类型的全部实例，写入 sink喵。
-
-    输入: session、type_qid、seen 已抓集合（就地更新）、sink 可写文件对象
-    输出: 本类型新增条数
-    预期: 某页返回空即停；每页失败重试 retries 次后放弃该页
-    """
-    added = 0
-    offset = 0
-    page_size = PAGE_OVERRIDE.get(type_qid, PAGE)
-    while True:
-        rows = None
-        for attempt in range(1, retries + 1):
-            try:
-                rows = sparql(session, page_query(type_qid, offset, page_size))
-                break
-            except Exception as exc:
-                detail = getattr(exc, "code", "")
-                # 间隔递增：504 是服务端算太久，连着重试只会继续打它喵
-                wait = min(5 * attempt, 60)
-                print(f"  [{type_qid} offset={offset}] 第 {attempt} 次失败 "
-                      f"{type(exc).__name__} {detail}，等 {wait}s", flush=True)
-                time.sleep(wait)
-        if rows is None:
-            # 绝不静默跳过：跳过一页就等于永久丢掉那 5000 条，
-            # 而且 OFFSET 分页跳过后无法事后定位漏了哪些喵
-            raise RuntimeError(
-                f"{type_qid} offset={offset} 连续 {retries} 次失败，"
-                f"已抓 {added} 条；修复网络后重跑会按已抓 QID 续上喵"
-            )
-        if not rows:
-            break
-        for row in rows:
-            qid = row["item"].rsplit("/", 1)[-1]
-            name = _to_simplified(row.get("name", "").strip())
-            # label 服务取不到中文/英文时会把 QID 自己当名字返回，这种没法用于提示词喵
-            if not name or name == qid:
-                continue
-            if qid in seen:
-                continue
-            seen.add(qid)
-            sink.write(json.dumps({
-                "qid": qid,
-                "name": name,
-                "sitelinks": int(row["n"]),
-                "type": type_qid,
-                "root": ROOT_TYPES.get(type_qid, ""),
-            }, ensure_ascii=False) + "\n")
-            added += 1
-        sink.flush()
-        offset += page_size
-        print(f"  {ROOT_TYPES.get(type_qid, type_qid)} offset={offset} "
-              f"+{len(rows)} 累计新增 {added:,}", flush=True)
-    return added
-
-
-def already_done(out: Path) -> set[str]:
-    """读出已抓 QID 集合，供断点续抓去重喵。
-
-    输入: out jsonl 路径（不存在视为空）
-    输出: 已写入的 QID 集合
-    预期: 坏行跳过不中断；同一 QID 多行仍只算一个
-    """
-    seen: set[str] = set()
-    if not out.exists():
-        return seen
-    with out.open("r", encoding="utf-8") as fp:
-        for line in fp:
-            try:
-                qid = json.loads(line).get("qid")
-            except (ValueError, AttributeError):
-                continue
-            if qid:
-                seen.add(qid)
-    return seen
-
-
-def fetch(out: Path, proxy: str) -> int:
-    """抓全部类型，追加写入 jsonl喵。
-
-    输入: out 输出路径；proxy
+    输入: out 输出路径；proxy（notebook 内传空）；progress 保留参数（兼容旧调用）
     输出: 落盘总条数
-    预期: 同一 QID 只写一次，跨类型去重
+    预期: 每类型走 QID 分片 + 批量取名两步；缓存断点续；跨类型去重
     """
     session = _opener(proxy)
     out.parent.mkdir(parents=True, exist_ok=True)
     seen = already_done(out)
     print(f"已有 {len(seen):,} 条", flush=True)
-
     started = time.time()
     with out.open("a", encoding="utf-8") as fp:
-        for type_qid in ROOT_TYPES:
-            added = fetch_type(session, type_qid, seen, fp)
-            print(f"[{ROOT_TYPES[type_qid]}] 新增 {added:,}，总计 {len(seen):,}，"
+        for type_qid, root_name in ROOT_TYPES.items():
+            cache = out.with_name(f"{out.stem}_{type_qid}_ids.jsonl")
+            pairs = fetch_qids(session, type_qid, MIN_SITELINKS.get(type_qid, 0), cache)
+            qids = [qid for qid, _ in pairs]
+            sits = {qid: n for qid, n in pairs}
+            names = fetch_labels(session, qids)
+            added = 0
+            for qid in qids:
+                if qid in seen:
+                    continue
+                name = names.get(qid)
+                if not name or name == qid:
+                    continue
+                seen.add(qid)
+                fp.write(json.dumps({
+                    "qid": qid,
+                    "name": name,
+                    "sitelinks": sits[qid],
+                    "type": type_qid,
+                    "root": root_name,
+                }, ensure_ascii=False) + "\n")
+                added += 1
+            fp.flush()
+            print(f"[{root_name}] 新增 {added:,}，总计 {len(seen):,}，"
                   f"{time.time()-started:.0f}s", flush=True)
     return len(seen)
 
