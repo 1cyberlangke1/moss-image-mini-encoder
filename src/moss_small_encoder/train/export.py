@@ -18,7 +18,7 @@ from safetensors.torch import save_file
 def save_linear(
     path: Path, solution, meta: dict | None = None, sink=None
 ) -> None:
-    """把纯线性 Ridge 参数导出成对标原参考项目的 safetensors。
+    """把纯线性 Ridge 参数导出成六张量 safetensors。
 
     Args:
         path: 输出路径。

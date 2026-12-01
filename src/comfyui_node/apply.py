@@ -6,10 +6,13 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import folder_paths
 import torch
 
-from .adapter import adapter_on, load_adapter, to_comfy_taps
+from .adapter import load_adapter, project_features, to_comfy_taps
+from .lora import apply_text_lora_hooks, load_text_lora
 
 ADAPTER_FOLDER = "moss_encoder_adapters"
 NONE = "none"
@@ -28,17 +31,49 @@ def _adapter_choices() -> list[str]:
     return [NONE] + [name for name in names if name.endswith(".safetensors")]
 
 
-class _ProjectedClip:
-    """包一层 CLIP：编码完顺手做投影，下游看到的仍是 CLIP。"""
+def _find_num_layers(clip) -> int:
+    """从 ComfyUI CLIP 对象递归定位文本主干层数喵。"""
+    root = getattr(clip, "cond_stage_model", clip)
+    clip_key = getattr(root, "clip", None)
+    preferred = getattr(root, clip_key, None) if isinstance(clip_key, str) else None
+    candidates = [preferred, root]
+    candidates.extend(root.modules() if hasattr(root, "modules") else [])
+    for candidate in candidates:
+        value = getattr(candidate, "num_layers", None)
+        if isinstance(value, int) and value > 0:
+            return value
+    raise ValueError("无法从 CLIP 文本编码器定位 num_layers喵")
 
-    def __init__(self, clip, adapter_path: str) -> None:
+
+class _ProjectedClip:
+    """包装 CLIP，在编码期间临时挂 LoRA，结束后按需投影喵。"""
+
+    def __init__(
+        self,
+        clip,
+        adapter_path: str | None,
+        lora_path: str | None = None,
+    ) -> None:
+        """保存底层 CLIP、可选投影和可选 LoRA 喵。"""
         self._clip = clip
         self._adapter_path = adapter_path
-        loaded = load_adapter(adapter_path)
-        self._loaded = loaded
-        self._taps = list(loaded["taps"])
-        inner = getattr(clip.cond_stage_model, clip.cond_stage_model.clip)
-        self._layer_idx = to_comfy_taps(self._taps, int(inner.num_layers))
+        self._lora_path = lora_path
+        if adapter_path is None:
+            self._loaded = None
+            self._taps: list[int] = []
+            self._layer_idx: list[int] | None = None
+        else:
+            loaded = load_adapter(adapter_path)
+            self._loaded = loaded
+            self._taps = list(loaded["taps"])
+            self._layer_idx = to_comfy_taps(
+                self._taps,
+                _find_num_layers(clip),
+            )
+        self._lora_pairs, self._lora_scale = (
+            load_text_lora(lora_path) if lora_path else ({}, 1.0)
+        )
+        self._lora_root = getattr(clip, "cond_stage_model", clip)
 
     def __getattr__(self, name: str):
         return getattr(self._clip, name)
@@ -50,6 +85,8 @@ class _ProjectedClip:
         输出: 投影后的条件张量，dtype 与输入一致
         预期: 宽度与适配器匹配；token 0 换回 teacher 的 sink
         """
+        if self._loaded is None:
+            return cond
         if cond.ndim != 4:
             raise ValueError(
                 f"期望多抽头输出 [B, taps, T, H]，实际 {tuple(cond.shape)}；"
@@ -57,27 +94,17 @@ class _ProjectedClip:
             )
         batch, n_taps, n_tok, hidden = cond.shape
         feats = cond.permute(0, 2, 1, 3).reshape(batch, n_tok, n_taps * hidden)
-        device = feats.device
-        feats = feats.float()
-        d_in = int(feats.shape[-1])
-        if d_in != int(self._loaded["weight"].shape[0]):
-            raise ValueError(
-                f"抽头拼接后是 {d_in} 维，适配器要 {int(self._loaded['weight'].shape[0])} 维；"
-                f"当前抽头 {self._taps}"
-            )
+        return project_features(self._loaded, feats)
 
-        out_batch = []
-        w = adapter_on(self._loaded, device)
-        # 适配器里带 sink 就把 token 0 换回 teacher 的实测向量；老产物没有就原样保留喵
-        head = w["sink"].unsqueeze(0) if "sink" in w else None
-        for row in feats:
-            body = row[1:] if head is not None else row
-            z = (body - w["mean_in"]) / w["std_in"]
-            proj = (z @ w["weight"] * w["std_out"] + w["mean_out"]).half().float()
-            if not bool(torch.isfinite(proj).all()):
-                raise ValueError("投影结果含 NaN/Inf，适配器或输入特征异常")
-            out_batch.append(torch.cat([head, proj], dim=0) if head is not None else proj)
-        return torch.stack(out_batch, dim=0).to(cond.dtype)
+    def _lora_context(self):
+        """返回本次文本编码使用的 LoRA 上下文管理器喵。"""
+        if not self._lora_pairs:
+            return nullcontext()
+        return apply_text_lora_hooks(
+            self._lora_root,
+            self._lora_pairs,
+            self._lora_scale,
+        )
 
     def encode_from_tokens(self, tokens, return_pooled=False, return_dict=False):
         """覆写编码入口；三种返回形态分别投影后再交回 ComfyUI。
@@ -91,13 +118,18 @@ class _ProjectedClip:
             与底层 `CLIP.encode_from_tokens` 同构，只是 cond 已被投影喵。
         """
         previous = getattr(self._clip, "layer_idx", None)
-        self._clip.layer_idx = self._layer_idx
+        if self._layer_idx is not None:
+            self._clip.layer_idx = self._layer_idx
         try:
-            encoded = self._clip.encode_from_tokens(
-                tokens, return_pooled=return_pooled, return_dict=return_dict
-            )
+            with self._lora_context():
+                encoded = self._clip.encode_from_tokens(
+                    tokens,
+                    return_pooled=return_pooled,
+                    return_dict=return_dict,
+                )
         finally:
-            self._clip.layer_idx = previous
+            if self._layer_idx is not None:
+                self._clip.layer_idx = previous
 
         if return_dict:
             out = dict(encoded)
@@ -123,18 +155,25 @@ class _ProjectedClip:
             `[[cond, meta], ...]`，cond 已投影成 `[B, T, 4096]`喵。
         """
         previous = getattr(self._clip, "layer_idx", None)
-        self._clip.layer_idx = self._layer_idx
+        if self._layer_idx is not None:
+            self._clip.layer_idx = self._layer_idx
         try:
-            out = self._clip.encode_from_tokens_scheduled(
-                tokens,
-                unprojected=unprojected,
-                add_dict=add_dict or {},
-                show_pbar=show_pbar,
-            )
+            with self._lora_context():
+                out = self._clip.encode_from_tokens_scheduled(
+                    tokens,
+                    unprojected=unprojected,
+                    add_dict=add_dict or {},
+                    show_pbar=show_pbar,
+                )
         finally:
-            self._clip.layer_idx = previous
+            if self._layer_idx is not None:
+                self._clip.layer_idx = previous
         return [[self._project(cond), meta] for cond, meta in out]
 
     def clone(self, *args, **kwargs):
         """深拷贝底层 clip，并用同样的参数重新包一层。"""
-        return _ProjectedClip(self._clip.clone(*args, **kwargs), self._adapter_path)
+        return _ProjectedClip(
+            self._clip.clone(*args, **kwargs),
+            self._adapter_path,
+            self._lora_path,
+        )

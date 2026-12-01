@@ -56,3 +56,135 @@ python src/scripts/quantize_encoder.py \
 ### 说明
 - 量化过程基于 `comfy_kitchen` 的实现，与 ComfyUI 原生运行时的前向算子保持一致；
 - 遵循 Qwen 架构特性，自动跳过 `linear_attn.conv1d`、`linear_attn.in_proj_a/b`、`embed_tokens`、`lm_head` 与 `visual` 等关键层。
+
+---
+
+## 3. Kaggle TPU 教师特征 (`kaggle_teacher.py`)
+
+用官方 BF16 `Qwen/Qwen3.5-9B` 在 Kaggle TPU v5e-8 上提取 MOSS 最后一层逐 token 隐状态喵。脚本会固定模型 revision 与 tokenizer SHA256，并核对重分词长度，避免师生样本错位喵。
+
+### 输入与输出
+
+- 输入是当前账号的 `moss-corpus`，启动前由 Kaggle metadata 自动挂载，不下载训练语料喵。
+- 每片输出 `teacher.raw`、`sink_sum.npy` 和 `meta.json`，随后上传为私有 Kaggle 数据集喵。
+- 全部分片完成后输出 `<账号>/moss-teacher-v<语料版本>-done`，其中 `done.json` 列出连续分片，`sink.npy` 是 FP32 平均 attention sink喵。
+- `teacher.raw` 是连续 `[tokens, 4096]` FP16，包含每行 token 0；拟合时需跳过每行 token 0 并改用完成数据集里的 sink喵。
+
+### 一键运行
+
+```bash
+kaggle auth login
+python src/scripts/kaggle_teacher.py --dry-run
+python src/scripts/kaggle_teacher.py
+```
+
+登录账号由 `kaggle auth login` 的本地登录态提供，脚本运行时会读取，仓库中不保存用户名喵。命令只查询 Kaggle 元数据并推送脚本，模型权重下载、编译和前向都在 Kaggle TPU 上执行喵。已有完成索引且本地文件清单连续齐全时命令不启动 TPU，否则会挂载并复验全部分片，通过后不安装教师运行时并立即 `exit 0`喵。会话中断后再次运行会自动挂载已经 ready 的分片，并从第一片缺失位置继续喵。
+
+可选参数 `--corpus owner/dataset`、`--corpus-version N`、`--shard-gib 15` 和 `--session-hours 8.25` 用于切换到别的语料或调整单片大小喵。TPU 加速器固定为 `TpuV5E8`，账号从当前 Kaggle 登录态读取，仓库中不保存用户名喵。
+
+### 顺序校验
+
+读取 `prompts.jsonl` 时保持文件原序，不按长度重新排序喵。分片边界只落在整条提示词之间，`meta.json`、`lengths`、`prompt_ids` 和 raw 写入使用同一份 rows喵。
+
+运行时还会逐项核对 vLLM 输出的 `prompt_token_ids`，并在第一批评测三条样本的批次与单条前向逐 token 余弦喵。任何 token 顺序变化、平均余弦低于 `0.995`、raw 字节数不符或完成索引少片都会中止写入喵。
+
+---
+
+## 4. 双 T4 闭式投影拟合 (`train_projection.py`)
+
+从分片教师缓存和 Qwen3.5 学生实时提取逐 token 特征，闭式拟合 `potatoforge_moss_encoder_projection_v1` 六张量适配器喵。支持 `ridge`、`ridge_norm` 和 Orthogonal Procrustes，多 tap 顺序由 `--taps` 固定喵。
+
+### 双卡运行
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node 2 \
+  src/scripts/train_projection.py \
+  --input-root /kaggle/input \
+  --student /kaggle/input/qwen3.5-0.8b \
+  --projection /kaggle/working/projection.safetensors \
+  --target-tokenizer-file /kaggle/input/tokenizer/tokenizer.json \
+  --alignment auto \
+  --taps auto \
+  --method ridge \
+  --ridge-lambda 10000
+```
+
+两个 rank 使用不同 prompt 子集流式累加 `XtX`、`XtY` 和矩统计，最后各做一次 `all-reduce`，rank 0 只求解和保存一次喵。语料不会拆出 `val` 或 `test`，全部 prompt 都参与拟合，λ 必须显式给出，避免拿不存在的验证集挑超参数喵。
+
+`procrustes` 的累计矩阵在双卡归约后由 rank 0 执行 SVD喵。`ridge_norm` 使用同一闭式解后按训练集教师总方差做全局缩放喵。
+
+`--alignment auto` 会先比较双方 token ids，再选择实际对齐方式喵。`same_token` 直接 1:1 对齐，`forced_target_seg` 先按教师 token 切片再逐片编码学生 tokenizer，`char_overlap` 使用双方字符 offsets 构造行随机矩阵喵。最终 alignment 写入适配器 metadata，训练和推理不能各自改变喵。
+
+---
+
+## 5. 双 T4 LoRA 功能损失训练 (`train_lora.py`)
+
+脚本冻结 Qwen3.5 主干，只训练 Rank-32 文本 LoRA 和六张量投影中的 `weight`，比较 MOSS 冻结 `text_embedder` 对师生 4096 维条件的功能输出喵。
+
+### 双卡运行
+
+```bash
+python -m torch.distributed.run --standalone --nproc_per_node 2 \
+  src/scripts/train_lora.py \
+  --input-root /kaggle/input \
+  --student /kaggle/input/qwen3.5-0.8b \
+  --projection /kaggle/input/projection/projection.safetensors \
+  --moss-model /kaggle/input/moss-image \
+  --target-tokenizer-file /kaggle/input/tokenizer/tokenizer.json \
+  --alignment auto \
+  --output-dir /kaggle/working/moss_lora \
+  --taps auto \
+  --rank 32 \
+  --alpha 32 \
+  --dtype bfloat16 \
+  --epochs 3 \
+  --grad-accum 4
+```
+
+训练循环保持每个 rank 每条 prompt 一次前向，两张 T4 一起组成一个全局 pair喵。DDP 前向期间不允许 padding 混入 MOSS `text_embedder`，梯度按 `--grad-accum` 累积后同步更新喵。LoRA dropout 固定为 0，主干梯度检查点默认开启，适合两张 T4 各 16 GB 的显存喵。
+
+训练计算固定使用 `bfloat16`，T4 也使用 BF16 路径喵。`float16` 会被参数解析拒绝，CPU 小模型测试可使用 `float32`喵。
+
+AdamW 使用两个参数组喵。文本 LoRA 默认学习率 `3e-4`、weight decay `1e-2`；投影 `weight` 默认学习率 `1e-4`、weight decay `1e-4`喵。可通过 `--lora-lr`、`--projection-lr`、`--lora-weight-decay`、`--projection-weight-decay` 显式覆盖喵。
+
+学生可以是 Qwen3.5、Gemma 或其他 HuggingFace 模型喵。跨 tokenizer 家族必须使用 `--alignment forced_target_seg` 或 `char_overlap`，并把教师 tokenizer 传给 `--target-tokenizer-file`喵。通用模型默认 LoRA 目标使用内置 Qwen 模块名，Gemma 等模型应显式传入 `--lora-target-modules all-linear` 或对应模块清单喵。
+
+`--taps auto` 从模型 `config.json` 读取真实层数，自动选择最多六个间隔层并包含 layer 0 和倒数第二层喵。需要指定层时可以传入 `--taps 0,4,8,12,-2` 手动覆盖喵。LoRA 脚本不传 `--taps` 时继承投影 metadata，显式传 `auto` 或层号列表才覆盖喵。
+
+训练不切验证集，不按未知数据挑 checkpoint喵。日志每步写 `step=... loss=... cosine=...`，结束后自动生成 `<output-dir>/loss.svg`，图里只有真实训练曲线喵。
+
+### 产物
+
+| 路径 | 内容 |
+|---|---|
+| `checkpoint-<step>.safetensors` | 文本 LoRA 与投影 `weight` 的可训练张量，支持续跑喵 |
+| `lora_adapter/` | PEFT LoRA 原始增量喵 |
+| `text_lora.safetensors` | ComfyUI 可临时挂载的文本 LoRA喵 |
+| `projection_lora.safetensors` | 联合训练后的六张量投影喵 |
+| `merged_hf/` | LoRA 已合并的 HuggingFace 文本模型目录喵 |
+| `merged_comfy.safetensors` | 带 `model.language_model.*` 前缀的 ComfyUI 完整文本编码器喵 |
+| `loss.svg` | 无验证曲线的训练 loss 图喵 |
+
+LoRA 阶段训练文本主干 LoRA 与六张量投影中的 `weight`喵。学生主干原权重、MOSS `text_embedder`、投影均值和标准差、sink 以及视觉塔保持冻结喵。
+
+Qwen 下游 ComfyUI 直接使用 `merged_comfy.safetensors` 和 `projection_lora.safetensors`，不需要动态加载 LoRA喵。其他模型家族使用 `merged_hf/`，并由对应的 HuggingFace 编码器加载喵。
+
+`MossCLIPLoader` 已覆盖 Qwen 合并主干的加载路径喵。合并文件直接放入 `models/text_encoders/`，训练后的投影放入 `models/moss_encoder_adapters/`，节点加载 `merged_comfy.safetensors` 并选择 `projection_lora.safetensors` 即可喵。
+
+---
+
+## 6. 独立适配器推理 (`apply_projection.py`)
+
+不启动 ComfyUI 也能验证适配器加载、抽头宽度、sink 注入和输出形状喵。
+
+```bash
+python src/scripts/apply_projection.py \
+  --adapter output/projection.safetensors \
+  --input features.npy \
+  --output condition.npy \
+  --device cpu
+```
+
+输入支持 `[T,d_in]` 或 `[B,T,d_in]`，输出固定为 float32 `[...,4096]`喵。ComfyUI 节点和这个入口共用 `comfyui_node.adapter.project_features`，不存在两套投影实现喵。
+
+训练阶段和产物说明见 [`training-pipeline.md`](training-pipeline.md)喵。

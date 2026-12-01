@@ -42,7 +42,6 @@ from .ridge import (
 from .store import StreamReader
 
 # 网格上界必须远超预期最优：若最优落在边界，说明真正的最优在网格外（欠拟合）。
-# 参考项目文档专门警告过这一点，而我们原先的上界 1e6 恰好被选中。
 LAMBDAS = (1e-3, 1e-2, 1e-1, 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8)
 
 

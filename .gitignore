@@ -85,6 +85,9 @@ build-*/
 # 训练产出的适配器与检查点都是可复现的中间产物，不入库。
 /output/*
 
+# Kaggle notebook 推送时生成的暂存目录。
+/push_kernel/
+
 # AI AGENT 本地笔记（不入库）
 AGENTS.md
 PLAN.md

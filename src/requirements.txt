@@ -16,6 +16,8 @@ psutil>=5.9.0
 truststore==0.10.5
 # Kaggle 数据集自动发布（notebook 里 whoami / dataset_upload）；本地只验证不上传。
 kagglehub==1.0.3
+# Kaggle 一键推送与 TPU 状态查询；账号由本机登录态提供，不写进仓库喵。
+kaggle==2.2.5
 # Wikidata 的 label 服务在 zh-hans 缺失时回退到繁体（三菱電機/蘋果公司），
 # 抓实体时本地再转一次简体。纯 Python 字典，无二进制依赖。
 zhconv>=1.4.3
@@ -25,6 +27,8 @@ zhconv>=1.4.3
 torch==2.11.0+cu128
 transformers==5.21.0
 safetensors>=0.4.3
+# MOSS 官方 pipeline 的 text_embedder/RoPE 源码依赖喵。
+diffusers==0.41.0
 
 # w4a8 量化权重的反量化与融合 matmul（Apache-2.0，自身没有强制依赖）。
 # 9B 的 6.84 GiB int8 权重靠它常驻显存，不展开成 18.4 GB 的 bf16。
@@ -46,8 +50,9 @@ einops>=0.8
 
 # causal-conv1d 在 Windows 上没有预编译 wheel，setup.py 还会尝试联网下载
 # 不存在的资产。必须本机编译，步骤见 README「编码」一节，所以不写进这里
-# 以免 `pip install -r` 因为编译环境缺失而整体失败。
-# causal-conv1d==1.7.0
+# 以免 `pip install -r` 因为编译环境缺失而整体失败喵。Kaggle 双 T4 Linux
+# 环境直接安装，避免 Qwen3.5 LoRA 训练退回慢速 F.conv1d 喵。
+causal-conv1d==1.7.0 ; sys_platform == "linux"
 
 # packed 编码（--packed）除了上面两个包，还要 flash-attn 的 varlen 接口。
 # 它同样没有 PyPI 的 Windows wheel，只有社区预编译版，且必须与 torch 和

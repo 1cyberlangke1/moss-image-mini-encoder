@@ -309,7 +309,7 @@ def _build_draft(rng: random.Random, lang: str, variant: str) -> dict:
         summary_caption = _pick(rng, SUMMARY_SCENES_EN)
         obj_pool, text_pool = CAPTION_OBJECT_EN, CAPTION_TEXT_EN
 
-    # 少量样本复刻官方 assets 里出现的空 summary（002 号就是这样）。
+    # skill 变体有 5% 概率生成合法的空 summary，其余样本填入 caption 和可选字段。
     if variant == "skill" and rng.random() < 0.05:
         summary: dict = {}
     elif variant == "skill":

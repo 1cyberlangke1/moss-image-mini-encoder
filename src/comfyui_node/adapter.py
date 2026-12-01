@@ -170,3 +170,52 @@ def adapter_on(loaded: dict, device: torch.device) -> dict:
     }
     _DEVICE_CACHE[key] = moved
     return moved
+
+
+@torch.inference_mode()
+def project_features(
+    loaded: dict,
+    features: torch.Tensor,
+    *,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """把 `[B,T,d_in]` 或 `[T,d_in]` 学生特征投影成 4096 维条件喵。
+
+    输入特征末维必须等于适配置信宽度，token 0 在有 sink 时整体替换喵。
+    输出保持输入 dtype，形状为 `[B,T,4096]` 或 `[T,4096]`喵。
+    预期任何宽度、有限性或抽头拼接错误在返回前失败喵。
+    """
+    if not isinstance(features, torch.Tensor) or features.ndim not in (2, 3):
+        raise ValueError(
+            f"features 必须是二维或三维 Tensor，实际 {type(features)}喵"
+        )
+    squeeze = features.ndim == 2
+    source = features.unsqueeze(0) if squeeze else features
+    if source.shape[1] == 0:
+        raise ValueError("features 至少需要一个 token喵")
+    target_device = device or source.device
+    work = source.to(device=target_device, dtype=torch.float32)
+    width = int(work.shape[-1])
+    expected_width = int(loaded["weight"].shape[0])
+    if width != expected_width:
+        raise ValueError(
+            f"抽头拼接后是 {width} 维，适配器要 {expected_width} 维喵"
+        )
+    if not bool(torch.isfinite(work).all()):
+        raise ValueError("投影输入含 NaN/Inf喵")
+    weights = adapter_on(loaded, target_device)
+    head = weights.get("sink")
+    body = work[:, 1:] if head is not None else work
+    normalized = (body - weights["mean_in"]) / weights["std_in"]
+    projected = (
+        normalized @ weights["weight"] * weights["std_out"] + weights["mean_out"]
+    ).half().float()
+    if head is not None:
+        projected = torch.cat(
+            [head.float().view(1, 1, -1).expand(work.shape[0], 1, -1), projected],
+            dim=1,
+        )
+    if not bool(torch.isfinite(projected).all()):
+        raise ValueError("投影结果含 NaN/Inf，适配器或输入特征异常喵")
+    output = projected.to(dtype=source.dtype)
+    return output[0] if squeeze else output

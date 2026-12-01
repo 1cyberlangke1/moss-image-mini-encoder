@@ -1,0 +1,69 @@
+"""双卡 prompt 分片与无验证集批规划喵。"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import numpy as np
+
+
+def partition_prompt_indices(
+    prompt_count: int, rank: int, world_size: int
+) -> np.ndarray:
+    """把全部 prompt 按 rank 轮转切分，不额外制造 val/test 集合喵。"""
+    if prompt_count < 0:
+        raise ValueError("prompt_count 必须非负喵")
+    if world_size <= 0 or not 0 <= rank < world_size:
+        raise ValueError(f"rank={rank} 不在 world_size={world_size} 范围内喵")
+    return np.arange(rank, prompt_count, world_size, dtype=np.int64)
+
+
+def plan_prompt_batches(
+    lengths: Sequence[int],
+    *,
+    prompt_indices: Sequence[int] | np.ndarray | None = None,
+    max_tokens: int,
+    max_prompts: int,
+) -> list[list[int]]:
+    """保持 prompt 原顺序和完整性，按 token/条数预算切批喵。"""
+    if max_tokens <= 0 or max_prompts <= 0:
+        raise ValueError("max_tokens 和 max_prompts 都必须大于 0喵")
+    indices = (
+        np.arange(len(lengths), dtype=np.int64)
+        if prompt_indices is None
+        else np.asarray(prompt_indices, dtype=np.int64)
+    )
+    batches: list[list[int]] = []
+    current: list[int] = []
+    used = 0
+    for value in indices:
+        index = int(value)
+        if not 0 <= index < len(lengths):
+            raise IndexError(f"prompt 下标 {index} 越界喵")
+        length = int(lengths[index])
+        if length <= 0:
+            raise ValueError(f"prompt {index} 的 token 数必须为正喵")
+        crowded = bool(current) and (
+            used + length > max_tokens or len(current) >= max_prompts
+        )
+        if crowded:
+            batches.append(current)
+            current = []
+            used = 0
+        current.append(index)
+        used += length
+    if current:
+        batches.append(current)
+    return batches
+
+
+def pair_prompt_indices(prompt_count: int) -> list[list[int]]:
+    """按双卡每 rank 一条 prompt 配成全局对，奇数尾项重复自身喵。"""
+    if prompt_count <= 0:
+        raise ValueError("prompt_count 必须为正喵")
+    pairs = []
+    for start in range(0, prompt_count, 2):
+        first = start
+        second = start + 1 if start + 1 < prompt_count else first
+        pairs.append([first, second])
+    return pairs

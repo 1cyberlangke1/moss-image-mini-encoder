@@ -1,14 +1,10 @@
-"""导出格式契约：钉住「从参考项目实测出来的」格式，不依赖任何外部文件喵。
+"""导出格式契约测试，不依赖任何外部文件喵。
 
-原先这里读 `tmp/refs/` 下一份 21 MB 的参考适配器做对拍，离线就整组跳过——
-测试不该依赖外部下载喵。现在改成：用我们自己的 `save_linear` 生成文件，
-再用**曾经从真实文件里量出来的契约**去断言喵。
-
-契约来源（实测值，记在这里避免再下载）：
-- 张量表：weight / mean_in / std_in / mean_out / std_out（参考项目没有 sink）
+契约：
+- 张量表：weight / mean_in / std_in / mean_out / std_out
 - weight 是 F16，其余统计量是 F32
 - metadata: format=potatoforge_moss_encoder_projection_v1,
-  source_layer=target_layer=last_normalized, alpha=0.01（参考项目）
+  source_layer=target_layer=last_normalized, alpha=0.01
 - data_offsets 连续、从 0 开始、总和等于数据区长度
 
 这里不依赖 safetensors 库：直接按它的头格式解析，装没装都不影响喵。
@@ -27,7 +23,7 @@ from moss_small_encoder.train.export import save_linear
 from moss_small_encoder.train.ridge import RidgeSolution
 
 REQUIRED = {"weight", "mean_in", "std_in", "mean_out", "std_out"}
-REFERENCE_FORMAT = "potatoforge_moss_encoder_projection_v1"
+EXPORT_FORMAT = "potatoforge_moss_encoder_projection_v1"
 
 
 def read_header(path: Path) -> tuple[dict, dict, int]:
@@ -110,7 +106,7 @@ def test_metadata_contract(tmp_path: Path) -> None:
 
     _, metadata, _ = read_header(path)
 
-    assert metadata["format"] == REFERENCE_FORMAT
+    assert metadata["format"] == EXPORT_FORMAT
     assert metadata["source_layer"] == "last_normalized"
     assert metadata["target_layer"] == "last_normalized"
     assert float(metadata["alpha"]) == pytest.approx(0.01)

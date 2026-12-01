@@ -7,6 +7,7 @@ import os
 import folder_paths
 
 ADAPTER_FOLDER = "moss_encoder_adapters"
+LORA_FOLDER = "moss_encoder_loras"
 
 
 def register_adapter_folder() -> str:
@@ -22,4 +23,13 @@ def register_adapter_folder() -> str:
     os.makedirs(directory, exist_ok=True)
     if ADAPTER_FOLDER not in folder_paths.folder_names_and_paths:
         folder_paths.add_model_folder_path(ADAPTER_FOLDER, directory)
+    return directory
+
+
+def register_lora_folder() -> str:
+    """注册 `models/moss_encoder_loras` 并返回目录喵。"""
+    directory = os.path.join(folder_paths.models_dir, LORA_FOLDER)
+    os.makedirs(directory, exist_ok=True)
+    if LORA_FOLDER not in folder_paths.folder_names_and_paths:
+        folder_paths.add_model_folder_path(LORA_FOLDER, directory)
     return directory

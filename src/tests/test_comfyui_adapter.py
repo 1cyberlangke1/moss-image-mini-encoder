@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import sys
+import types
+import importlib
 
 import pytest
 import torch
@@ -30,6 +33,22 @@ def _write_adapter(path, *, d_in=6, meta=None, std_zero=False, sink=True):
     if std_zero:
         tensors["std_in"] = torch.zeros(d_in, dtype=torch.float32)
     save_file(tensors, str(path), metadata=meta or {"format": adapter.ADAPTER_FORMAT})
+    return path
+
+
+def _write_projection_adapter(path) -> Path:
+    """写一个可验证 token0 sink 与投影输出的 4 维适配器喵。"""
+    d_in = 4
+    mean_out = torch.arange(4096, dtype=torch.float32)
+    tensors = {
+        "weight": torch.zeros(d_in, 4096, dtype=torch.float16),
+        "mean_in": torch.zeros(d_in, dtype=torch.float32),
+        "std_in": torch.ones(d_in, dtype=torch.float32),
+        "mean_out": mean_out,
+        "std_out": torch.ones(4096, dtype=torch.float32),
+        "sink": torch.full((4096,), 7.0, dtype=torch.float32),
+    }
+    save_file(tensors, str(path), metadata={"format": adapter.ADAPTER_FORMAT, "taps": "-1"})
     return path
 
 
@@ -223,3 +242,100 @@ class TestAdapterOn:
         assert torch.equal(cpu_out, cuda_out), (
             f"fp16 后最大差 {(cpu_out - cuda_out).abs().max():.6g}"
         )
+
+
+class TestProjectFeatures:
+    """纯推理投影应在写盘前处理 batch、token 顺序与 sink 喵。"""
+
+    def test_injects_sink_and_preserves_batch(self, tmp_path):
+        """输入 `[B,T,d_in]`，期望 token 0 为 sink、其余 token 为投影值喵。"""
+        loaded = adapter.load_adapter(_write_projection_adapter(tmp_path / "p.safetensors"))
+        features = torch.randn(2, 3, 4, dtype=torch.bfloat16)
+        output = adapter.project_features(loaded, features)
+        assert output.shape == (2, 3, 4096)
+        assert output.dtype == torch.bfloat16
+        assert torch.equal(output[:, 0].float(), torch.full((2, 4096), 7.0))
+        expected = (
+            torch.arange(4096, dtype=torch.float32)
+            .half()
+            .float()
+            .bfloat16()
+            .float()
+        )
+        assert torch.equal(output[:, 1].float(), expected.expand(2, -1))
+
+    def test_rejects_wrong_input_width(self, tmp_path):
+        """适配器输入宽度不一致时要给可读错误喵。"""
+        loaded = adapter.load_adapter(_write_projection_adapter(tmp_path / "p.safetensors"))
+        with pytest.raises(ValueError, match="抽头拼接"):
+            adapter.project_features(loaded, torch.zeros(1, 2, 5))
+
+
+def test_projection_cli_roundtrip_npy(tmp_path):
+    """独立推理入口应从 npy 特征输出含 sink 的 4096 维 npy喵。"""
+    import numpy as np
+    from scripts.apply_projection import apply_projection_file
+
+    feature_path = tmp_path / "features.npy"
+    output_path = tmp_path / "condition.npy"
+    np.save(feature_path, np.ones((2, 3, 4), dtype=np.float32))
+    apply_projection_file(
+        _write_projection_adapter(tmp_path / "p.safetensors"),
+        feature_path,
+        output_path,
+    )
+    result = np.load(output_path)
+    assert result.shape == (2, 3, 4096)
+    assert result.dtype == np.float32
+    assert np.all(result[:, 0] == 7.0)
+
+
+def test_moss_loader_wraps_merged_clip_with_projection(tmp_path, monkeypatch):
+    """加载器应接收 merged 主干文件并套上训练后的投影喵。"""
+    adapter_path = _write_projection_adapter(tmp_path / "projection_lora.safetensors")
+    loader_calls = []
+
+    class FakeInner:
+        """提供层数的最低 CLIP 内部模型喵。"""
+
+        num_layers = 24
+
+    class FakeClip:
+        """模拟官方 CLIP 返回对象喵。"""
+
+        def __init__(self):
+            """创建能定位内部模型的嵌套属性喵。"""
+            self.cond_stage_model = types.SimpleNamespace(
+                clip="inner", inner=FakeInner()
+            )
+
+        def clone(self, *args, **kwargs):
+            """返回自身即可用于重复包装喵。"""
+            return self
+
+    fake_nodes = types.ModuleType("nodes")
+
+    class CLIPLoader:
+        """记录官方加载参数的替身喵。"""
+
+        def load_clip(self, clip_name, type, device):
+            """返回伪 CLIP 并记录调用喵。"""
+            loader_calls.append((clip_name, type, device))
+            return (FakeClip(),)
+
+    fake_nodes.CLIPLoader = CLIPLoader
+    fake_folder = types.ModuleType("folder_paths")
+    fake_folder.get_full_path = lambda folder, name: str(adapter_path)
+    fake_folder.get_filename_list = lambda folder: []
+    monkeypatch.setitem(sys.modules, "nodes", fake_nodes)
+    monkeypatch.setitem(sys.modules, "folder_paths", fake_folder)
+    monkeypatch.delitem(sys.modules, "comfyui_node.loader", raising=False)
+    loader_module = importlib.import_module("comfyui_node.loader")
+    (loaded,) = loader_module.MossCLIPLoader().load(
+        "merged_comfy.safetensors",
+        "moss_image",
+        "projection_lora.safetensors",
+    )
+    assert loader_calls == [("merged_comfy.safetensors", "moss_image", "default")]
+    assert type(loaded).__name__ == "_ProjectedClip"
+    assert loaded._adapter_path == str(adapter_path)

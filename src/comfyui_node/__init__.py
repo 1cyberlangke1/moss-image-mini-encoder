@@ -17,15 +17,17 @@ NODE_CLASS_MAPPINGS: dict[str, type] = {}
 NODE_DISPLAY_NAME_MAPPINGS: dict[str, str] = {}
 
 try:
-    from .encode import register_adapter_folder
+    from .encode import register_adapter_folder, register_lora_folder
 
     _ADAPTER_DIR = register_adapter_folder()
+    _LORA_DIR = register_lora_folder()
     from .loader import NODE_CLASS_MAPPINGS as _LOADER_CLS
     from .loader import NODE_DISPLAY_NAME_MAPPINGS as _LOADER_NAME
 
     NODE_CLASS_MAPPINGS.update(_LOADER_CLS)
     NODE_DISPLAY_NAME_MAPPINGS.update(_LOADER_NAME)
     print(f"[moss-08b-adapter] 适配器目录: {_ADAPTER_DIR}", flush=True)
+    print(f"[moss-08b-adapter] LoRA 目录: {_LORA_DIR}", flush=True)
 except Exception as error:  # noqa: BLE001 - 加载失败时给一条可读信息，不让整个 ComfyUI 起不来
     print(f"[moss-08b-adapter] MossCLIPLoader 未加载: {error}", flush=True)
 

@@ -16,10 +16,19 @@ import folder_paths
 import nodes as comfy_nodes
 
 from .apply import NONE, _ProjectedClip, _adapter_choices
+from .lora import lora_choices
 
 ADAPTER_FOLDER = "moss_encoder_adapters"
-# 只暴露 MOSS 这一种类型：节点名就叫 MOSS，选别的是误用
-TYPES = ["moss_image"]
+
+
+def _clip_types() -> list[str]:
+    """返回官方 CLIPLoader 支持的文本编码器类型喵。"""
+    try:
+        values = comfy_nodes.CLIPLoader.INPUT_TYPES()["required"]["type"][0]
+        result = [str(value) for value in values]
+    except Exception:
+        result = []
+    return list(dict.fromkeys(["moss_image", *result]))
 
 
 class MossCLIPLoader:
@@ -33,11 +42,21 @@ class MossCLIPLoader:
                     folder_paths.get_filename_list("text_encoders"),
                     {"tooltip": "Qwen3.5 学生权重（0.8B / 2B / 4B），9B 请用官方 CLIPLoader"},
                 ),
-                "type": (TYPES, {"tooltip": "MOSS-Image 只接受 moss_image"}),
+                "type": (
+                    _clip_types(),
+                    {"tooltip": "选择 ComfyUI 支持的学生文本编码器类型"},
+                ),
                 "adapter": (_adapter_choices(), {"tooltip": "选 none 表示不投影，等价于官方用法"}),
             },
             "optional": {
                 "device": (["default", "cpu"], {"advanced": True}),
+                "lora": (
+                    lora_choices(),
+                    {
+                        "advanced": True,
+                        "tooltip": "可选文本 LoRA 文件；放在 moss_encoder_loras 目录",
+                    },
+                ),
             },
         }
 
@@ -49,7 +68,7 @@ class MossCLIPLoader:
         "projection, so a standard CLIP Text Encode returns 4096-dim conditions."
     )
 
-    def load(self, clip_name, type, adapter, device="default"):
+    def load(self, clip_name, type, adapter, device="default", lora="none"):
         """加载 CLIP 并按需包装投影。
 
         Args:
@@ -57,6 +76,7 @@ class MossCLIPLoader:
             type: 固定 `moss_image`。
             adapter: 适配器文件名，或 `none`。
             device: `default` 或 `cpu`。
+            lora: 可选文本 LoRA 文件名，或 `none`喵。
 
         Returns:
             `(clip,)`，官方 CLIP 对象或装好投影的包装对象喵。
@@ -65,13 +85,29 @@ class MossCLIPLoader:
             ValueError: 适配器文件找不到。
         """
         clip = comfy_nodes.CLIPLoader().load_clip(clip_name, type, device)[0]
-        name = adapter.strip()
-        if name.lower() == NONE:
+        adapter_name = adapter.strip()
+        lora_name = lora.strip()
+        adapter_path = None
+        lora_path = None
+        if adapter_name.lower() != NONE:
+            adapter_path = (
+                folder_paths.get_full_path(ADAPTER_FOLDER, adapter_name)
+                or adapter_name
+            )
+            if not os.path.isfile(adapter_path):
+                raise ValueError(f"找不到适配器：{adapter_name}")
+        if lora_name.lower() != NONE:
+            from .lora import LORA_FOLDER
+
+            lora_path = (
+                folder_paths.get_full_path(LORA_FOLDER, lora_name)
+                or lora_name
+            )
+            if not os.path.isfile(lora_path):
+                raise ValueError(f"找不到 LoRA：{lora_name}")
+        if adapter_path is None and lora_path is None:
             return (clip,)
-        resolved = folder_paths.get_full_path(ADAPTER_FOLDER, name) or name
-        if not os.path.isfile(resolved):
-            raise ValueError(f"找不到适配器：{name}")
-        return (_ProjectedClip(clip, resolved),)
+        return (_ProjectedClip(clip, adapter_path, lora_path),)
 
 
 NODE_CLASS_MAPPINGS = {"MossCLIPLoader": MossCLIPLoader}

@@ -154,9 +154,9 @@ def build_int8_tensorwise(prefix: str, handle, device, dtype: torch.dtype):
         `QuantizedTensor`，layout 为 `TensorWiseINT8Layout`。
 
     Notes:
-        构造方式照抄 ComfyUI `comfy/ops.py` 的 int8_tensorwise 分支：
-        `Params(scale=..., convrot=..., convrot_groupsize=..., orig_dtype, orig_shape)`，
-        weight 保持 int8 不展开喵。`convrot` 必须从 `comfy_quant` 里读，
+        构造 `Params(scale=..., convrot=..., convrot_groupsize=...,
+        orig_dtype, orig_shape)`，weight 保持 int8 不展开喵。
+        `convrot` 必须从 `comfy_quant` 里读，
         漏掉就是没做逆旋转——和当初 `embed_tokens` 那个坑同型喵。
     """
     from comfy_kitchen.tensor.base import QuantizedTensor
