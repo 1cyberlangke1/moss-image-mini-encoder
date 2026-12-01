@@ -402,6 +402,27 @@ def fetch_type(
     return added
 
 
+def already_done(out: Path) -> set[str]:
+    """读出已抓 QID 集合，供断点续抓去重喵。
+
+    输入: out jsonl 路径（不存在视为空）
+    输出: 已写入的 QID 集合
+    预期: 坏行跳过不中断；同一 QID 多行仍只算一个
+    """
+    seen: set[str] = set()
+    if not out.exists():
+        return seen
+    with out.open("r", encoding="utf-8") as fp:
+        for line in fp:
+            try:
+                qid = json.loads(line).get("qid")
+            except (ValueError, AttributeError):
+                continue
+            if qid:
+                seen.add(qid)
+    return seen
+
+
 def fetch(out: Path, proxy: str) -> int:
     """抓全部类型，追加写入 jsonl喵。
 
