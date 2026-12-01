@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -93,6 +94,30 @@ def _write_tiny_llama_student(root: Path) -> None:
     )
 
 
+def _write_tiny_gemma_student(root: Path) -> None:
+    """写入随机初始化两层 Gemma3 文本主干喵。"""
+    from transformers import Gemma3TextConfig, Gemma3TextModel
+
+    root.mkdir(parents=True)
+    config = Gemma3TextConfig(
+        vocab_size=8,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        max_position_embeddings=128,
+        hidden_activation="gelu_pytorch_tanh",
+    )
+    torch.manual_seed(4)
+    model = Gemma3TextModel(config)
+    save_file(model.state_dict(), str(root / "model.safetensors"))
+    (root / "config.json").write_text(
+        json.dumps(config.to_dict()), encoding="utf-8"
+    )
+
+
 def _write_moss_component(root: Path) -> None:
     """写入可加载的最小 MOSS text_embedder 与 RoPE喵。"""
     transformer = root / "transformer"
@@ -138,28 +163,44 @@ def _write_moss_component(root: Path) -> None:
 def _write_teacher_cache(
     input_root: Path,
     tokenizer_path: Path,
-    prompt_text: str,
+    prompt_text: str | list[str],
 ) -> Path:
-    """写入一条 prompt 和对应的一分片教师缓存喵。"""
+    """写入一条或多条 prompt 和对应的单分片教师缓存喵。"""
     from tokenizers import Tokenizer
 
     from moss_small_encoder.tokenizer import MOSS_TEMPLATE
 
+    prompt_texts = [prompt_text] if isinstance(prompt_text, str) else prompt_text
+    if not prompt_texts or any(not text for text in prompt_texts):
+        raise ValueError("prompt_texts 必须是非空字符串列表喵")
     corpus = input_root / "moss-corpus"
     corpus.mkdir(parents=True)
     prompts = corpus / "prompts.jsonl"
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
-    token_count = len(
-        tokenizer.encode(
-            MOSS_TEMPLATE.format(text=prompt_text),
-            add_special_tokens=False,
-        ).ids
+    prompt_ids = (
+        ["smoke"]
+        if len(prompt_texts) == 1
+        else [f"smoke-{index}" for index in range(len(prompt_texts))]
     )
-    prompts.write_text(
-        json.dumps(
-            {"id": "smoke", "text": prompt_text, "n_tokens": token_count}
+    token_counts = [
+        len(
+            tokenizer.encode(
+                MOSS_TEMPLATE.format(text=text),
+                add_special_tokens=False,
+            ).ids
         )
-        + "\n",
+        for text in prompt_texts
+    ]
+    prompts.write_text(
+        "".join(
+            json.dumps(
+                {"id": prompt_id, "text": text, "n_tokens": token_count}
+            )
+            + "\n"
+            for prompt_id, text, token_count in zip(
+                prompt_ids, prompt_texts, token_counts
+            )
+        ),
         encoding="utf-8",
     )
     fingerprint = hashlib.sha256(prompts.read_bytes()).hexdigest()
@@ -167,7 +208,7 @@ def _write_teacher_cache(
     part = input_root / part_name.split("/")[1]
     part.mkdir()
     teacher = np.random.default_rng(7).normal(
-        0.0, 0.1, size=(token_count, 4096)
+        0.0, 0.1, size=(sum(token_counts), 4096)
     ).astype(np.float16)
     teacher.tofile(part / "teacher.raw")
     np.save(part / "sink_sum.npy", np.ones(4096, dtype=np.float64))
@@ -178,10 +219,10 @@ def _write_teacher_cache(
         "corpus_fingerprint": fingerprint,
         "shard_index": 1,
         "row_start": 0,
-        "row_stop": 1,
-        "prompt_ids": ["smoke"],
-        "lengths": [token_count],
-        "n_tokens": token_count,
+        "row_stop": len(prompt_texts),
+        "prompt_ids": prompt_ids,
+        "lengths": token_counts,
+        "n_tokens": sum(token_counts),
         "hidden_size": 4096,
         "dtype": "float16",
         "raw_includes_sink": True,
@@ -205,8 +246,8 @@ def _write_teacher_cache(
                 "corpus": "owner/moss-corpus",
                 "corpus_version": 1,
                 "corpus_fingerprint": fingerprint,
-                "n_prompts": 1,
-                "n_tokens": token_count,
+                "n_prompts": len(prompt_texts),
+                "n_tokens": sum(token_counts),
                 "hidden_size": 4096,
                 "dtype": "float16",
                 "raw_includes_sink": True,
@@ -215,8 +256,8 @@ def _write_teacher_cache(
                         "dataset": part_name,
                         "shard_index": 1,
                         "row_start": 0,
-                        "row_stop": 1,
-                        "tokens": token_count,
+                        "row_stop": len(prompt_texts),
+                        "tokens": sum(token_counts),
                     }
                 ],
             }
@@ -498,31 +539,94 @@ def _run_cpu_smoke(
     assert not torch.equal(initial_q_proj, trained_q_proj)
 
 
+def _run_cpu_training_process(
+    script: Path,
+    command_args: list[str],
+    *,
+    workers: int | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """运行独立训练脚本，可用静态 rendezvous 启动多个 CPU rank喵。"""
+    environment = os.environ.copy()
+    environment["CUDA_VISIBLE_DEVICES"] = ""
+    environment["USE_LIBUV"] = "0"
+    environment.pop("RANK", None)
+    environment.pop("WORLD_SIZE", None)
+    environment.pop("LOCAL_RANK", None)
+    if workers is None:
+        command = [sys.executable, str(script), *command_args]
+        result = subprocess.run(
+            command,
+            cwd=script.parents[2],
+            env=environment,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise AssertionError(
+                f"训练子进程退出 {result.returncode}\n"
+                f"stdout:\n{result.stdout}\n"
+                f"stderr:\n{result.stderr}"
+            )
+        return result
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = int(probe.getsockname()[1])
+    environment.update(
+        {
+            "MASTER_ADDR": "127.0.0.1",
+            "MASTER_PORT": str(port),
+            "WORLD_SIZE": str(workers),
+            "OMP_NUM_THREADS": "1",
+        }
+    )
+    processes: list[subprocess.Popen[str]] = []
+    for rank in range(workers):
+        rank_environment = environment.copy()
+        rank_environment["RANK"] = str(rank)
+        rank_environment["LOCAL_RANK"] = str(rank)
+        processes.append(
+            subprocess.Popen(
+                [sys.executable, str(script), *command_args, "--worker"],
+                cwd=script.parents[2],
+                env=rank_environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        )
+    failures: list[str] = []
+    last: subprocess.CompletedProcess[str] | None = None
+    for rank, process in enumerate(processes):
+        stdout, stderr = process.communicate()
+        last = subprocess.CompletedProcess(
+            process.args, process.returncode, stdout, stderr
+        )
+        if process.returncode != 0:
+            failures.append(
+                f"rank {rank} 退出 {process.returncode}\n"
+                f"stdout:\n{stdout}\n"
+                f"stderr:\n{stderr}"
+            )
+    if failures:
+        raise AssertionError("\n".join(failures))
+    if last is None:
+        raise AssertionError("没有启动任何训练 rank喵")
+    return last
+
+
 def test_train_lora_process_resume_runs_step_two_once(tmp_path: Path) -> None:
     """两个独立进程应只执行 step 1 和 step 2，恢复时不重复记录喵。"""
     args, output, _, _ = _cpu_smoke_fixture(
         tmp_path, "same_token", _write_tiny_student
     )
     script = Path(__file__).resolve().parents[1] / "scripts" / "train_lora.py"
-    environment = os.environ.copy()
-    environment["CUDA_VISIBLE_DEVICES"] = ""
-    environment.pop("RANK", None)
-    environment.pop("WORLD_SIZE", None)
-    environment.pop("LOCAL_RANK", None)
-
-    def run(command_args: list[str]) -> subprocess.CompletedProcess[str]:
-        """运行独立训练进程，失败时把 stdout/stderr 一起带回喵。"""
-        return subprocess.run(
-            [sys.executable, str(script), *command_args],
-            cwd=script.parents[2],
-            env=environment,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-
-    first = run([*args, "--epochs", "2", "--max-steps", "1"])
-    second = run(
+    first = _run_cpu_training_process(
+        script, [*args, "--epochs", "2", "--max-steps", "1"]
+    )
+    second = _run_cpu_training_process(
+        script,
         [
             *args,
             "--epochs",
@@ -543,6 +647,21 @@ def test_train_lora_process_resume_runs_step_two_once(tmp_path: Path) -> None:
     assert (output / "checkpoint-2.pt").is_file()
 
 
+def test_train_lora_cpu_two_rank_ddp_runs_one_step(tmp_path: Path) -> None:
+    """两个 CPU rank 应通过 Gloo 同步梯度并只记录一个全局 step喵。"""
+    args, output, _, _ = _cpu_smoke_fixture(
+        tmp_path, "same_token", _write_tiny_student
+    )
+    script = Path(__file__).resolve().parents[1] / "scripts" / "train_lora.py"
+    result = _run_cpu_training_process(script, args, workers=2)
+    assert result.returncode == 0
+    log = (output / "train.log").read_text(encoding="utf-8")
+    assert log.count("step=1 loss=") == 1
+    assert "world_size=2" in log
+    assert (output / "checkpoint-1.safetensors").is_file()
+    assert (output / "projection_lora.safetensors").is_file()
+
+
 @pytest.mark.parametrize(
     "alignment",
     ["same_token", "forced_target_seg", "char_overlap"],
@@ -557,6 +676,11 @@ def test_train_lora_cpu_smoke_produces_all_artifacts(
 def test_train_lora_accepts_decoder_only_llm(tmp_path: Path) -> None:
     """非 VLM 的 Llama 文本主干也能执行一步前向、反向与 optimizer step喵。"""
     _run_cpu_smoke(tmp_path, "same_token", _write_tiny_llama_student)
+
+
+def test_train_lora_accepts_gemma_text_family(tmp_path: Path) -> None:
+    """Gemma3 文本架构应通过自动模型加载和 LoRA 注入完成一步训练喵。"""
+    _run_cpu_smoke(tmp_path, "same_token", _write_tiny_gemma_student)
 
 
 def test_train_projection_auto_taps_uses_model_layer_count(
@@ -595,6 +719,51 @@ def test_train_projection_auto_taps_uses_model_layer_count(
             "1",
             "--dtype",
             "bfloat16",
+            "--limit-prompts",
+            "1",
+            "--output",
+            str(output),
+        ]
+    )
+    assert code == 0
+    with safe_open(str(output), framework="pt", device="cpu") as handle:
+        assert tuple(handle.get_tensor("weight").shape) == (32, 4096)
+        assert (handle.metadata() or {}).get("taps") == "0,1"
+
+
+def test_train_projection_accepts_gemma_text_family(tmp_path: Path) -> None:
+    """Gemma3 应通过 AutoModel hidden_states 路径拟合并导出投影喵。"""
+    from scripts.train_projection import main
+
+    tokenizer_path = tmp_path / "tokenizer.json"
+    _write_word_tokenizer(tokenizer_path)
+    student = tmp_path / "student"
+    _write_tiny_gemma_student(student)
+    input_root = tmp_path / "input"
+    prompts = _write_teacher_cache(input_root, tokenizer_path, "cat")
+    output = tmp_path / "projection.safetensors"
+    code = main(
+        [
+            "--input-root",
+            str(input_root),
+            "--prompts",
+            str(prompts),
+            "--student",
+            str(student),
+            "--tokenizer-file",
+            str(tokenizer_path),
+            "--target-tokenizer-file",
+            str(tokenizer_path),
+            "--alignment",
+            "same_token",
+            "--taps",
+            "auto",
+            "--method",
+            "ridge",
+            "--ridge-lambda",
+            "1",
+            "--dtype",
+            "float32",
             "--limit-prompts",
             "1",
             "--output",
@@ -677,3 +846,65 @@ def test_train_projection_resumes_completed_checkpoint_without_reloading_student
 
     monkeypatch.setattr(train_projection, "QwenStudent", fail_student)
     assert train_projection.main(args) == 0
+
+
+def test_train_projection_cpu_two_rank_ddp_reduces_all_prompts(
+    tmp_path: Path,
+) -> None:
+    """两个 CPU rank 分别累计半批数据，再做一次 all-reduce 和 rank0 导出喵。"""
+    tokenizer_path = tmp_path / "tokenizer.json"
+    _write_word_tokenizer(tokenizer_path)
+    student = tmp_path / "student"
+    _write_tiny_student(student)
+    input_root = tmp_path / "input"
+    prompts = _write_teacher_cache(
+        input_root, tokenizer_path, ["cat", "cat cat"]
+    )
+    output = tmp_path / "projection.safetensors"
+    state_dir = tmp_path / "projection-state"
+    script = Path(__file__).resolve().parents[1] / "scripts" / "train_projection.py"
+    args = [
+        "--input-root",
+        str(input_root),
+        "--prompts",
+        str(prompts),
+        "--student",
+        str(student),
+        "--tokenizer-file",
+        str(tokenizer_path),
+        "--target-tokenizer-file",
+        str(tokenizer_path),
+        "--alignment",
+        "same_token",
+        "--taps",
+        "auto",
+        "--method",
+        "ridge",
+        "--ridge-lambda",
+        "1",
+        "--dtype",
+        "float32",
+        "--limit-prompts",
+        "2",
+        "--max-batch-prompts",
+        "1",
+        "--checkpoint-every",
+        "1",
+        "--state-dir",
+        str(state_dir),
+        "--output",
+        str(output),
+    ]
+    result = _run_cpu_training_process(script, args, workers=2)
+    assert result.returncode == 0
+    with safe_open(str(output), framework="pt", device="cpu") as handle:
+        metadata = handle.metadata() or {}
+        assert tuple(handle.get_tensor("weight").shape) == (32, 4096)
+    assert metadata.get("world_size") == "2"
+    assert metadata.get("n_prompts") == "2"
+    for rank in (0, 1):
+        pointer = json.loads(
+            (state_dir / f"rank-{rank}.json").read_text(encoding="utf-8")
+        )
+        assert pointer["next_batch"] == 1
+        assert (state_dir / pointer["accumulator"]).is_file()

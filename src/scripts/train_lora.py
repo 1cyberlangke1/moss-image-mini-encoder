@@ -122,15 +122,17 @@ def _find_prompts(input_root: Path) -> Path:
 def _distributed_context(
     allow_cpu: bool = False,
 ) -> tuple[int, int, int, torch.device]:
-    """初始化 NCCL，返回 rank、world、local_rank 与单卡设备喵。"""
+    """初始化 NCCL 或 Gloo，返回 rank、world、local_rank 与设备喵。"""
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    has_cuda = torch.cuda.device_count() > 0
     if world_size > 1:
-        torch.distributed.init_process_group("nccl")
-    if not torch.cuda.is_available() and not allow_cpu:
+        backend = "nccl" if has_cuda else "gloo"
+        torch.distributed.init_process_group(backend)
+    if not has_cuda and not allow_cpu:
         raise RuntimeError("LoRA 训练需要 CUDA T4喵")
-    if torch.cuda.is_available():
+    if has_cuda:
         torch.cuda.set_device(local_rank)
         device = torch.device("cuda", local_rank)
     else:
@@ -328,9 +330,10 @@ def _build_optimizer(model: torch.nn.Module, args: argparse.Namespace):
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
             continue
-        if name == "projection.weight":
+        normalized_name = name.removeprefix("module.")
+        if normalized_name == "projection.weight":
             projection_parameters.append(parameter)
-        elif ".lora_" in name:
+        elif ".lora_" in normalized_name:
             lora_parameters.append(parameter)
         else:
             unknown.append(name)
@@ -425,7 +428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ddp_model = (
         torch.nn.parallel.DistributedDataParallel(
             model,
-            device_ids=[device.index],
+            device_ids=[device.index] if device.type == "cuda" else None,
             broadcast_buffers=False,
             find_unused_parameters=False,
         )
