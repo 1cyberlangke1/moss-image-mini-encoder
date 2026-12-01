@@ -412,7 +412,6 @@ def _iter_characters_cn(bucket: dict, cfg: dict) -> Iterator[dict]:
     for record in danbooru_cn.iter_records(
         Path(bucket["tags_cn"]),
         per_character=bucket.get("per_character", 4),
-        seed=cfg["seed"],
         min_post_count=bucket.get("min_post_count", 0),
         max_characters=bucket.get("max_characters"),
     ):
