@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -342,14 +345,12 @@ def test_lora_checkpoint_restores_optimizer_and_scheduler(tmp_path: Path) -> Non
     assert restored_scheduler.last_epoch == 1
 
 
-def _run_cpu_smoke(
+def _cpu_smoke_fixture(
     tmp_path: Path,
     alignment: str,
     write_student,
-) -> None:
-    """用指定文本主干真实运行一步训练并检查全部产物喵。"""
-    from scripts.train_lora import main
-
+) -> tuple[list[str], Path, Path, Path]:
+    """构造可重复使用的小模型训练参数与输出目录喵。"""
     target_tokenizer_path = tmp_path / "target-tokenizer.json"
     _write_word_tokenizer(target_tokenizer_path)
     donor_tokenizer_path = tmp_path / "donor-tokenizer.json"
@@ -367,7 +368,7 @@ def _run_cpu_smoke(
     _write_projection(projection)
     output = tmp_path / "output"
 
-    code = main(
+    return (
         [
             "--input-root",
             str(input_root),
@@ -408,8 +409,25 @@ def _run_cpu_smoke(
             "--allow-cpu-smoke",
             "--lora-target-modules",
             "q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj",
-        ]
+        ],
+        output,
+        projection,
+        student,
     )
+
+
+def _run_cpu_smoke(
+    tmp_path: Path,
+    alignment: str,
+    write_student,
+) -> None:
+    """用指定文本主干真实运行一步训练并检查全部产物喵。"""
+    from scripts.train_lora import main
+
+    args, output, projection, student = _cpu_smoke_fixture(
+        tmp_path, alignment, write_student
+    )
+    code = main(args)
     assert code == 0
     assert (output / "checkpoint-1.safetensors").is_file()
     assert (output / "checkpoint-1.pt").is_file()
@@ -478,6 +496,51 @@ def _run_cpu_smoke(
         )
         trained_q_proj = handle.get_tensor(merged_q_proj_key)
     assert not torch.equal(initial_q_proj, trained_q_proj)
+
+
+def test_train_lora_process_resume_runs_step_two_once(tmp_path: Path) -> None:
+    """两个独立进程应只执行 step 1 和 step 2，恢复时不重复记录喵。"""
+    args, output, _, _ = _cpu_smoke_fixture(
+        tmp_path, "same_token", _write_tiny_student
+    )
+    script = Path(__file__).resolve().parents[1] / "scripts" / "train_lora.py"
+    environment = os.environ.copy()
+    environment["CUDA_VISIBLE_DEVICES"] = ""
+    environment.pop("RANK", None)
+    environment.pop("WORLD_SIZE", None)
+    environment.pop("LOCAL_RANK", None)
+
+    def run(command_args: list[str]) -> subprocess.CompletedProcess[str]:
+        """运行独立训练进程，失败时把 stdout/stderr 一起带回喵。"""
+        return subprocess.run(
+            [sys.executable, str(script), *command_args],
+            cwd=script.parents[2],
+            env=environment,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    first = run([*args, "--epochs", "2", "--max-steps", "1"])
+    second = run(
+        [
+            *args,
+            "--epochs",
+            "2",
+            "--max-steps",
+            "2",
+            "--resume",
+            str(output / "checkpoint-1.safetensors"),
+        ]
+    )
+    assert first.returncode == 0
+    assert second.returncode == 0
+    log = (output / "train.log").read_text(encoding="utf-8")
+    assert log.count("step=1 loss=") == 1
+    assert log.count("step=2 loss=") == 1
+    assert "step=3 loss=" not in log
+    assert (output / "checkpoint-2.safetensors").is_file()
+    assert (output / "checkpoint-2.pt").is_file()
 
 
 @pytest.mark.parametrize(
