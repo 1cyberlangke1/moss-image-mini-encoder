@@ -76,26 +76,30 @@ def _is_transient(exc: Exception) -> bool:
     return False
 
 
+DEFAULT_MAX_RETRIES = 5
+
+
 def sparql(
     session: urllib.request.OpenerDirector,
     query: str,
     label: str = "",
     timeout: int = 180,
+    max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> list[dict]:
-    """POST 一条 SPARQL，瞬时错误无限重试，返回 bindings 列表喵。
+    """POST 一条 SPARQL，瞬时错误有限重试，返回 bindings 列表喵。
 
-    输入: session、query、label 日志前缀、timeout 单次超时秒
+    输入: session、query、label 日志前缀、timeout 单次超时秒、max_retries 重试上限
     输出: [{"item": "...", "name": "...", ...}]
-    预期: 408/429/5xx 与连接/超时/JSON 错无限重试，指数退避封顶 60s 加抖动；
-          400 等非瞬时错立即抛；Ctrl-C 不吞喵。
+    预期: 408/429/5xx 与连接/超时/JSON 错最多重试 max_retries 次，指数退避封顶 60s
+          加抖动，429/503 尊重 Retry-After；重试耗尽抛异常由调用方跳过该片；
+          400 等非瞬时错立即抛；Ctrl-C 不吞。
     """
     body = urllib.parse.urlencode({"query": query, "format": "json"}).encode()
     req = urllib.request.Request(
         ENDPOINT, data=body,
         headers={"User-Agent": UA, "Accept": "application/sparql-results+json"},
     )
-    attempt = 0
-    while True:
+    for attempt in range(1, max_retries + 2):
         try:
             with session.open(req, timeout=timeout) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
@@ -104,13 +108,19 @@ def sparql(
         except KeyboardInterrupt:
             raise
         except Exception as exc:
-            if not _is_transient(exc):
+            if not _is_transient(exc) or attempt > max_retries:
                 raise
-            attempt += 1
             detail = getattr(exc, "code", "")
             wait = min(BASE_WAIT * (2 ** min(attempt - 1, 6)), MAX_WAIT)
+            # 429/503 带 Retry-After 时听服务端的，避免被封 24h 喵
+            retry_after = getattr(exc, "headers", {}) or {}
+            try:
+                if detail in (429, 503) and retry_after.get("Retry-After"):
+                    wait = max(wait, float(retry_after["Retry-After"]))
+            except (ValueError, TypeError):
+                pass
             jitter = random.uniform(0, 1)
-            print(f"  [{label or 'sparql'}] 第 {attempt} 次失败 "
+            print(f"  [{label or 'sparql'}] 第 {attempt}/{max_retries} 次失败 "
                   f"{type(exc).__name__} {detail}，{wait + jitter:.1f}s 后重试",
                   flush=True)
             time.sleep(wait + jitter)
@@ -157,7 +167,10 @@ def fetch_qids(
 
     known = {qid for qid, _ in found}
     empty_streak = 0
-    while empty_streak < max_empty:
+    failed: list[int] = []
+
+    def scan_slice(lo: int) -> list[dict] | None:
+        """扫一片；重试耗尽返回 None，由调用方记断点跳过，绝不无限卡喵。"""
         hi = lo + QID_STEP
         query = f"""
 SELECT ?item ?n WHERE {{
@@ -168,13 +181,26 @@ SELECT ?item ?n WHERE {{
   FILTER(?qid >= {lo} && ?qid < {hi})
 }}
 """
-        rows = sparql(session, query, label=f"QID {lo:,}-{hi:,}")
+        try:
+            return sparql(session, query, label=f"QID {lo:,}-{hi:,}")
+        except Exception as exc:
+            print(f"  [{type_qid}] QID {lo:,}-{hi:,} 失败跳过，稍后补："
+                  f"{type(exc).__name__} {getattr(exc, 'code', '')}", flush=True)
+            return None
+
+    while empty_streak < max_empty:
+        rows = scan_slice(lo)
+        if rows is None:
+            failed.append(lo)
+            lo += QID_STEP
+            continue
         slice_rows = [(row["item"].rsplit("/", 1)[-1], int(row["n"])) for row in rows]
         fresh = [(qid, n) for qid, n in slice_rows if qid not in known]
         known.update(qid for qid, _ in fresh)
         found.extend(fresh)
         empty_streak = 0 if rows else empty_streak + 1
-        print(f"  [{type_qid}] QID {lo:,}-{hi:,} +{len(fresh)} 累计 {len(found):,}", flush=True)
+        print(f"  [{type_qid}] QID {lo:,}-{lo + QID_STEP:,} +{len(fresh)} "
+              f"累计 {len(found):,}", flush=True)
         lo += QID_STEP
         if fresh:
             with cache.open("a", encoding="utf-8") as fp:
@@ -183,10 +209,32 @@ SELECT ?item ?n WHERE {{
         progress_path.write_text(
             json.dumps({"next_lo": lo, "done": False}), encoding="utf-8"
         )
+
+    # 回头补失败片一次：仍失败的明确列出，不静默、不死卡喵
+    still_failed: list[int] = []
+    for bad in failed:
+        rows = scan_slice(bad)
+        if rows is None:
+            still_failed.append(bad)
+            continue
+        slice_rows = [(row["item"].rsplit("/", 1)[-1], int(row["n"])) for row in rows]
+        fresh = [(qid, n) for qid, n in slice_rows if qid not in known]
+        known.update(qid for qid, _ in fresh)
+        found.extend(fresh)
+        if fresh:
+            with cache.open("a", encoding="utf-8") as fp:
+                for qid, n in fresh:
+                    fp.write(json.dumps({"qid": qid, "sitelinks": n}) + "\n")
+        print(f"  [{type_qid}] 补片 QID {bad:,}-{bad + QID_STEP:,} +{len(fresh)}", flush=True)
+    if still_failed:
+        print(f"  [{type_qid}] 警告：以下 QID 片补后仍失败，数据不完整："
+              f"{[f'{b}-{b + QID_STEP}' for b in still_failed]}", flush=True)
+
     progress_path.write_text(
-        json.dumps({"next_lo": lo, "done": True}), encoding="utf-8"
+        json.dumps({"next_lo": lo, "done": not still_failed}), encoding="utf-8"
     )
-    print(f"  [{type_qid}] ID 缓存完成 {len(found):,}", flush=True)
+    print(f"  [{type_qid}] ID 缓存完成 {len(found):,}"
+          f"（失败片 {len(still_failed)}）", flush=True)
     return found
 
 

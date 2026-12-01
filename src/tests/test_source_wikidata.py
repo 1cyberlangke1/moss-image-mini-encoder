@@ -83,17 +83,43 @@ def test_sparql_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
         wikidata.sparql(session, "SELECT")
 
 
-def test_sparql_backoff_capped(monkeypatch: pytest.MonkeyPatch) -> None:
-    """退避指数增长但封顶 60 秒，不会无限涨喵。"""
+def test_sparql_backoff_capped_then_raise(monkeypatch: pytest.MonkeyPatch) -> None:
+    """退避封顶 60s、重试耗尽抛异常，不无限卡喵。"""
     sleeps: list[float] = []
     monkeypatch.setattr(wikidata.time, "sleep", lambda s: sleeps.append(s))
     monkeypatch.setattr(wikidata.random, "uniform", lambda a, b: 0.0)
-    session = _Session([HTTPError("http", 503, "Unavailable", {}, None)] * 8 + [KeyboardInterrupt()])
+    session = _Session([HTTPError("http", 503, "Unavailable", {}, None)] * 10)
 
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(HTTPError):
         wikidata.sparql(session, "SELECT")
 
-    assert sleeps == [5, 10, 20, 40, 60, 60, 60, 60]
+    assert sleeps == [5, 10, 20, 40, 60]
+    assert session.calls == 6  # 1 首次 + 5 重试，然后抛喵
+
+
+def test_fetch_qids_skips_failed_slice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """某片失败跳过、继续后面的片，回头补仍失败则警告但不死卡喵。"""
+    cache = tmp_path / "ids.jsonl"
+    calls: list[int] = []
+
+    def fake_sparql(session, query, label="", max_retries=5):
+        import re
+        m = re.search(r"FILTER\(\?qid >= (\d+)", query)
+        lo = int(m.group(1)) if m else 0
+        calls.append(lo)
+        if lo == 0:  # 第一片区永久失败
+            raise HTTPError("http", 504, "Gateway Timeout", {}, None)
+        if lo >= 3 * wikidata.QID_STEP:  # 空片，收尾
+            return []
+        return [{"item": "http://www.wikidata.org/entity/Q9", "n": "3"}]
+
+    monkeypatch.setattr(wikidata, "sparql", fake_sparql)
+    pairs = wikidata.fetch_qids(None, "Q1", 0, cache, max_empty=1)
+
+    # 第一片区最终没数据（失败），但其它片正常推进、函数返回，不无限卡
+    assert 0 in calls
+    assert wikidata.QID_STEP in calls  # 后面的片照扫喵
+    assert isinstance(pairs, list)
 
 
 def test_fetch_qids_resume_from_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
