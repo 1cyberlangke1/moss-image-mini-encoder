@@ -265,6 +265,94 @@ def test_preflight_kernel_metadata_is_cpu_only() -> None:
     assert metadata["id"] == "caller/moss-runtime-mount-preflight"
 
 
+def test_run_spec_shard_stride_owns_subset() -> None:
+    """分段运行的会话只认自己那一组分片喵。"""
+    from scripts.kaggle_teacher import RunSpec
+
+    spec = RunSpec(
+        corpus="caller/moss-corpus",
+        corpus_version=1,
+        shard_bytes=1,
+        session_seconds=60,
+        backend="gpu",
+        shard_stride=3,
+        shard_offset=1,
+    )
+    assert [index for index in range(7) if spec.owns_shard(index)] == [1, 4]
+
+
+def test_run_spec_rejects_bad_stride_and_offset() -> None:
+    """跨度为零或偏移越界时必须报错喵。"""
+    from scripts.kaggle_teacher import RunSpec
+
+    with pytest.raises(ValueError, match="跨度"):
+        RunSpec(
+            corpus="caller/moss-corpus",
+            corpus_version=1,
+            shard_bytes=1,
+            session_seconds=60,
+            backend="gpu",
+            shard_stride=0,
+        )
+    with pytest.raises(ValueError, match="偏移"):
+        RunSpec(
+            corpus="caller/moss-corpus",
+            corpus_version=1,
+            shard_bytes=1,
+            session_seconds=60,
+            backend="gpu",
+            shard_stride=2,
+            shard_offset=2,
+        )
+
+
+def test_shard_indices_stay_global_under_stride() -> None:
+    """分段运行不重编号，第 6 个分片永远叫 p0006喵。"""
+    from scripts.kaggle_teacher import Job, Row, RunSpec, _part_handle, plan_shards
+
+    rows = [Row(f"p{index}", "x", 1) for index in range(10)]
+    shards = plan_shards(rows, 1)
+    assert [shard.index for shard in shards] == list(range(1, 11))
+
+    spec = RunSpec(
+        corpus="acct/moss-corpus",
+        corpus_version=1,
+        shard_bytes=1,
+        session_seconds=60,
+        backend="gpu",
+        shard_stride=2,
+        shard_offset=0,
+    )
+    job = Job(spec, "acct", ())
+    assert _part_handle(job, shards[5]).endswith("-p0006")
+
+
+def test_stride_offsets_partition_shards_disjointly() -> None:
+    """各偏移负责的分片互不重叠且合起来覆盖全部分片喵。"""
+    from scripts.kaggle_teacher import Row, RunSpec, plan_shards
+
+    rows = [Row(f"p{index}", "x", 1) for index in range(12)]
+    shards = plan_shards(rows, 1)
+    all_indices = [shard.index for shard in shards]
+    for stride in (2, 3, 5):
+        covered: list[int] = []
+        for offset in range(stride):
+            spec = RunSpec(
+                corpus="acct/moss-corpus",
+                corpus_version=1,
+                shard_bytes=1,
+                session_seconds=60,
+                backend="gpu",
+                shard_stride=stride,
+                shard_offset=offset,
+            )
+            owned = [index for index in all_indices if spec.owns_shard(index)]
+            assert owned, f"偏移 {offset} 不应为空"
+            covered.extend(owned)
+        assert sorted(covered) == all_indices
+        assert len(covered) == len(set(covered))
+
+
 def test_gpu_preflight_kernel_metadata_uses_dual_t4() -> None:
     """GPU 门禁必须走双 T4 并只挂运行时与教师模型喵。"""
     from scripts.kaggle_teacher import (
