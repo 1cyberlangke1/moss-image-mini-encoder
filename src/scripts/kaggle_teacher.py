@@ -1,15 +1,16 @@
-"""在 Kaggle TPU v5e-8 上提取 Qwen3.5-9B 教师特征，并支持一键推送。
+"""在 Kaggle TPU 或双 T4 上提取 Qwen3.5-9B 教师特征，并支持一键推送。
 
-输入: Kaggle 自动挂载的 prompts.jsonl，以及官方 BF16 Qwen/Qwen3.5-9B。
+输入: Kaggle 自动挂载的 prompts.jsonl、官方 BF16 Qwen/Qwen3.5-9B 和后端选择。
 输出: 若干独立 Kaggle 数据集，每片含 teacher.raw、sink_sum.npy 和忠实的 meta.json，
       全部分片完成后另有一个 done 数据集。
-预期: 本地启动只查询 Kaggle 元数据；TPU 运行时逐片处理并上传，每个分片可独立恢复，
-      检测到完整 done 数据集时立即退出，不下载、不加载教师模型喵。
+预期: 本地启动只查询 Kaggle 元数据；TPU/GPU 运行时逐片处理并上传，每个分片可独立恢复，
+      所有教师计算和落盘都使用 BF16，检测到完整 done 数据集时立即退出喵。
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -17,10 +18,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import time
+import zipfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable, Sequence
 
 import numpy as np
@@ -29,13 +33,35 @@ MODEL_ID = "Qwen/Qwen3.5-9B"
 MODEL_REVISION = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
 TOKENIZER_SHA256 = "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
 HIDDEN_SIZE = 4096
+VOCAB_SIZE = 248320
 MAX_TEXT_TOKENS = 4096
-CACHE_FORMAT = "potatoforge_moss_teacher_cache_v1"
+CACHE_FORMAT = "potatoforge_moss_teacher_cache_v2"
 KERNEL_SLUG_PREFIX = "moss-teacher"
 VLLM_TPU_VERSION = "0.28.0"
+VLLM_GPU_VERSION = "0.34.0"
+GPU_TORCH_VERSION = "2.14.0"
+GPU_TORCHVISION_VERSION = "0.29.0"
+TRANSFORMERS_VERSION = "5.21.0"
+CAUSAL_CONV1D_VERSION = "1.7.0"
 KAGGLEHUB_VERSION = "1.0.3"
 DEFAULT_SHARD_GIB = 15
-DEFAULT_SESSION_HOURS = 8.25
+KAGGLE_GPU_SESSION_HOURS = 12.0
+KAGGLE_TPU_SESSION_HOURS = 9.0
+DEFAULT_SESSION_HOURS = KAGGLE_GPU_SESSION_HOURS
+DEFAULT_GPU_BATCH_TOKENS = 8192
+GPU_ACCELERATOR = "NvidiaTeslaT4"
+GPU_RUNTIME_CACHE_PREFIX = "moss-teacher-gpu-runtime-bf16"
+GPU_MODEL_SLUG = "qwen3-5-9b-bf16"
+GPU_MODEL_FRAMEWORK = "Transformers"
+GPU_MODEL_INSTANCE = "default"
+LEGACY_RUNTIME_UNSAFE_NAME = re.compile(r"[^A-Za-z0-9._/-]+")
+GPU_MODEL_CACHE_FORMAT = "potatoforge_teacher_model_cache_v1"
+GPU_RUNTIME_CACHE_FORMAT = "potatoforge_teacher_runtime_cache_v1"
+GPU_TP_SIZE = 2
+GPU_RUNTIME_PTXAS = "triton/backends/nvidia/bin/ptxas"
+# 与 kaggle_teacher_cache.py 的构建格式保持一致；两脚本都被单独 staged喵。
+GPU_RUNTIME_BUNDLE_NAME = "runtime.bin"
+GPU_RUNTIME_BUNDLE_MAGIC = b"MOSS-RUNTIME-TAR-1\n"
 
 # 启动器只替换这一行，源文件始终保持零账号、零路径硬编码喵。
 RUNTIME_CONFIG_JSON = "{}"
@@ -54,6 +80,18 @@ class RunSpec:
     corpus_version: int
     shard_bytes: int = DEFAULT_SHARD_GIB * 1024**3
     session_seconds: int = int(DEFAULT_SESSION_HOURS * 3600)
+    backend: str = "tpu"
+    gpu_batch_tokens: int = DEFAULT_GPU_BATCH_TOKENS
+    runtime_cache: str | None = None
+    model_cache: str | None = None
+    runtime_kernel: str | None = None
+
+    def __post_init__(self) -> None:
+        """拒绝未知后端与无效 GPU 批次配置喵。"""
+        if self.backend not in {"tpu", "gpu"}:
+            raise ValueError(f"未知教师后端 {self.backend}喵")
+        if self.gpu_batch_tokens <= 0:
+            raise ValueError("GPU batch_tokens 必须大于 0喵")
 
     @property
     def corpus_ref(self) -> str:
@@ -63,7 +101,18 @@ class RunSpec:
     @property
     def slug(self) -> str:
         """返回教师产物 slug，版本包含在名字里，避免跨语料误用喵。"""
-        return f"{KERNEL_SLUG_PREFIX}-v{self.corpus_version}"
+        backend = "-gpu" if self.backend == "gpu" else ""
+        return f"{KERNEL_SLUG_PREFIX}{backend}-v{self.corpus_version}"
+
+    @property
+    def parallel_size(self) -> int:
+        """返回后端设计并行数；TPU 固定 TP8，GPU 固定使用双 T4喵。"""
+        return 2 if self.backend == "gpu" else 8
+
+    @property
+    def batch_tokens(self) -> int:
+        """返回一次教师前向的全局 token 预算喵。"""
+        return self.gpu_batch_tokens if self.backend == "gpu" else 32768
 
 
 @dataclass(frozen=True)
@@ -101,11 +150,47 @@ class Features:
 
     输入: `[sum(lengths), 4096]` 隐状态与 `[4096]` 每行 token 0 向量。
     输出: 不可变特征容器。
-    预期: hidden 稍后按 FP16 落盘，sink 在求和前保持浮点精度喵。
+    预期: hidden 稍后舍入成 BF16 落盘，sink 在求和前保持 FP32/FP64 精度喵。
     """
 
     hidden: np.ndarray
     sink: np.ndarray
+
+
+def bfloat16_bits(values: np.ndarray) -> np.ndarray:
+    """把数值按 round-to-nearest-even 转成 little-endian BF16 位模式喵。
+
+    输入:
+        values: 任意实数 ndarray，通常是教师 hidden 或测试 oracle喵。
+    输出:
+        C 连续 `<u2` ndarray，每个 uint16 保存一个 BF16 位模式喵。
+    预期:
+        不使用 NumPy float16 中转，NaN/Inf 应在调用方先行拒绝喵。
+    """
+    array = np.ascontiguousarray(values, dtype="<f4")
+    if not np.isfinite(array).all():
+        raise ValueError("BF16 落盘输入含 NaN 或 Inf喵")
+    bits = array.view("<u4")
+    rounding_bias = np.uint32(0x7FFF) + ((bits >> np.uint32(16)) & np.uint32(1))
+    return np.ascontiguousarray((bits + rounding_bias) >> np.uint32(16), dtype="<u2")
+
+
+def bfloat16_bits_to_float32(bits: np.ndarray) -> np.ndarray:
+    """把 little-endian BF16 位模式无损展开成 FP32 数值喵。
+
+    输入:
+        bits: `<u2` ndarray，值来自 ``teacher.raw``喵。
+    输出:
+        C 连续 `<f4` ndarray，数值与 BF16 原始值完全一致喵。
+    预期:
+        输入仍保持原始拍平顺序，调用方负责 reshape 成 token 行喵。
+    """
+    array = np.ascontiguousarray(bits)
+    if array.dtype != np.dtype("<u2"):
+        raise ValueError(f"BF16 位数组 dtype 必须是 <u2，得到 {array.dtype}喵")
+    return np.ascontiguousarray(
+        (array.astype(np.uint32) << np.uint32(16)).view("<f4")
+    )
 
 
 def validate_prompt_identity(
@@ -290,6 +375,7 @@ def _meta_matches(
     shard: Shard,
 ) -> bool:
     """比较分片元数据与当前语料切片，任何字段不同都返回 False喵。"""
+    frontend, frontend_version = _frontend_identity(spec)
     expected_ids = [row.prompt_id for row in expected_rows]
     expected_lengths = [row.n_tokens for row in expected_rows]
     checks = (
@@ -304,7 +390,11 @@ def _meta_matches(
         meta.get("lengths") == expected_lengths,
         int(meta.get("n_tokens", -1)) == shard.tokens,
         int(meta.get("hidden_size", -1)) == HIDDEN_SIZE,
-        meta.get("dtype") == "float16",
+        meta.get("dtype") == "bfloat16",
+        meta.get("dtype_storage") == "uint16_little_endian_bfloat16",
+        meta.get("backend") == spec.backend,
+        meta.get("frontend") == frontend,
+        meta.get("frontend_version") == frontend_version,
         meta.get("raw_includes_sink") is True,
         meta.get("sink_excluded_from_fit") is True,
         meta.get("feature_order") == "corpus_row_order_then_token_order",
@@ -313,6 +403,169 @@ def _meta_matches(
         meta.get("tokenizer_sha256") == TOKENIZER_SHA256,
     )
     return all(checks)
+
+
+def _frontend_identity(spec: RunSpec) -> tuple[str, str]:
+    """返回缓存所属前后端与版本，供分片恢复前严格比对喵。"""
+    if spec.backend == "gpu":
+        return "transformers-accelerate", TRANSFORMERS_VERSION
+    return "tpu-inference", VLLM_TPU_VERSION
+
+
+def validate_causal_conv1d_runtime() -> dict[str, str]:
+    """校验 Qwen3.5 GDN 使用的 causal_conv1d 及 CUDA 扩展喵。
+
+    输入: 无，读取当前 runtime 已安装的 Python 分发和模块喵。
+    输出: 包含版本、扩展路径和函数名的指纹喵。
+    预期: 版本为 1.7.0，Python 接口和 `causal_conv1d_cuda` 均可导入喵。
+    """
+    import importlib
+    import importlib.metadata
+
+    distribution_version = importlib.metadata.version("causal_conv1d")
+    if distribution_version.split("+", 1)[0] != CAUSAL_CONV1D_VERSION:
+        raise RuntimeError(
+            f"causal_conv1d={distribution_version}，"
+            f"预期 {CAUSAL_CONV1D_VERSION}喵"
+        )
+    package = importlib.import_module("causal_conv1d")
+    extension = importlib.import_module("causal_conv1d_cuda")
+    for name in ("causal_conv1d_fn", "causal_conv1d_update"):
+        if not callable(getattr(package, name, None)):
+            raise RuntimeError(f"causal_conv1d 缺少可调用接口 {name}喵")
+    extension_path = getattr(extension, "__file__", "")
+    if not extension_path:
+        raise RuntimeError("causal_conv1d_cuda 没有扩展文件路径喵")
+    return {
+        "version": distribution_version,
+        "extension": extension_path,
+        "function": "causal_conv1d_fn",
+        "update": "causal_conv1d_update",
+    }
+
+
+def _causal_conv1d_reference(
+    x,
+    weight,
+    bias,
+    activation: str | None = None,
+):
+    """用 PyTorch 原生卷积实现因果深度卷积参考输出喵。
+
+    输入:
+        x: ``[batch, dim, seqlen]`` 张量喵。
+        weight: ``[dim, width]`` 深度卷积核喵。
+        bias: ``[dim]`` 或 None喵。
+        activation: 目前只支持 ``"silu"`` 与 None喵。
+    输出: 与 ``x`` 同形状、同 dtype 的张量喵。
+    预期:
+        左补 ``width-1`` 后单侧卷积再截断，数学定义与 causal_conv1d 内核一致；
+        不依赖上游包是否导出 ``causal_conv1d_ref``喵。
+    """
+    import torch.nn.functional as functional
+
+    if x.ndim != 3:
+        raise ValueError(f"参考实现只接受三维输入，实际 {tuple(x.shape)}喵")
+    width = int(weight.shape[1])
+    padded = functional.pad(x, (width - 1, 0))
+    output = functional.conv1d(
+        padded,
+        weight.unsqueeze(1),
+        bias,
+        groups=int(x.shape[1]),
+    )
+    output = output[..., : int(x.shape[2])]
+    if activation is None:
+        return output
+    if activation != "silu":
+        raise ValueError(f"不支持的 causal_conv1d 激活：{activation}喵")
+    return functional.silu(output)
+
+
+def validate_causal_conv1d_bf16_execution(
+    device: object = "cuda",
+) -> dict[str, float]:
+    """在目标设备上执行 BF16 causal conv 并与原生卷积参考对拍喵。
+
+    输入:
+        device: Torch 设备字符串或对象，生产环境为 ``cuda``喵。
+    输出:
+        最大绝对误差、平均绝对误差和展平余弦喵。
+    预期:
+        输入、权重、偏置和输出必须为 BF16，全部有限且满足官方 BF16 容差喵。
+    """
+    import torch
+    import torch.nn.functional as functional
+    from causal_conv1d import causal_conv1d_fn
+
+    target = torch.device(device)
+    torch.manual_seed(20261203)
+    x = torch.randn(
+        2,
+        64,
+        128,
+        device=target,
+        dtype=torch.bfloat16,
+    )
+    weight = torch.randn(
+        64,
+        4,
+        device=target,
+        dtype=torch.bfloat16,
+    )
+    bias = torch.randn(64, device=target, dtype=torch.bfloat16)
+    output = causal_conv1d_fn(
+        x,
+        weight,
+        bias,
+        activation="silu",
+    )
+    reference = _causal_conv1d_reference(
+        x,
+        weight,
+        bias,
+        activation="silu",
+    )
+    if target.type == "cuda":
+        torch.cuda.synchronize(target)
+    if output.shape != x.shape or reference.shape != x.shape:
+        raise RuntimeError(
+            f"causal_conv1d 输出形状={tuple(output.shape)}，"
+            f"参考={tuple(reference.shape)}，预期={tuple(x.shape)}喵"
+        )
+    if output.dtype != torch.bfloat16 or reference.dtype != torch.bfloat16:
+        raise RuntimeError(
+            f"causal_conv1d dtype={output.dtype}，"
+            f"参考 dtype={reference.dtype}，预期 bfloat16喵"
+        )
+    if not torch.isfinite(output).all() or not torch.isfinite(reference).all():
+        raise RuntimeError("causal_conv1d BF16 对拍输出含 NaN 或 Inf喵")
+    difference = (output.float() - reference.float()).abs()
+    max_absolute = float(difference.max().item())
+    mean_absolute = float(difference.mean().item())
+    cosine = float(
+        functional.cosine_similarity(
+            output.float().flatten(),
+            reference.float().flatten(),
+            dim=0,
+        ).item()
+    )
+    if not torch.allclose(
+        output,
+        reference,
+        rtol=1e-2,
+        atol=5e-2,
+        equal_nan=False,
+    ):
+        raise RuntimeError(
+            f"causal_conv1d BF16 对拍失败：max_abs={max_absolute:.6g}，"
+            f"mean_abs={mean_absolute:.6g}，cos={cosine:.6f}喵"
+        )
+    return {
+        "max_absolute": max_absolute,
+        "mean_absolute": mean_absolute,
+        "cosine": cosine,
+    }
 
 
 def validate_shard(
@@ -369,7 +622,7 @@ def write_shard(
 ) -> None:
     """流式写出一个完整教师分片，再原子替换目标目录。
 
-    输入: 输出目录、全量行、分片、分词器和 TPU 前向回调。
+    输入: 输出目录、全量行、分片、分词器和 TPU/GPU 前向回调。
     输出: teacher.raw、sink_sum.npy、meta.json。
     预期: 重分词先全量核对；前向按 batch_tokens 切块，未完成目录不带有效元数据喵。
     """
@@ -411,7 +664,9 @@ def write_shard(
                         raise RuntimeError(
                             f"{row.prompt_id} sink 形状 {sink.shape}，预期 {(HIDDEN_SIZE,)}喵"
                         )
-                    hidden_parts.append(np.asarray(hidden, dtype="<f2"))
+                    if not np.isfinite(hidden).all() or not np.isfinite(sink).all():
+                        raise RuntimeError(f"{row.prompt_id} 特征含 NaN 或 Inf喵")
+                    hidden_parts.append(bfloat16_bits(hidden))
                     sink_sum += np.asarray(sink, dtype=np.float64)
                 block = np.concatenate(hidden_parts, axis=0)
                 if block.shape[0] != expected_tokens:
@@ -423,6 +678,7 @@ def write_shard(
         if written != shard.tokens:
             raise RuntimeError(f"分片写到 {written} token，预期 {shard.tokens}喵")
         np.save(staging / "sink_sum.npy", sink_sum, allow_pickle=False)
+        frontend, frontend_version = _frontend_identity(spec)
         meta = {
             "format": CACHE_FORMAT,
             "corpus": spec.corpus,
@@ -436,7 +692,9 @@ def write_shard(
             "lengths": [row.n_tokens for row in rows],
             "prompt_ids": [row.prompt_id for row in rows],
             "hidden_size": HIDDEN_SIZE,
-            "dtype": "float16",
+            "dtype": "bfloat16",
+            "dtype_storage": "uint16_little_endian_bfloat16",
+            "backend": spec.backend,
             "raw_includes_sink": True,
             "sink_excluded_from_fit": True,
             "feature_order": "corpus_row_order_then_token_order",
@@ -445,8 +703,8 @@ def write_shard(
             "tokenizer_sha256": TOKENIZER_SHA256,
             "max_text_tokens": MAX_TEXT_TOKENS,
             "tensor_parallel_size": tensor_parallel_size,
-            "frontend": "tpu-inference",
-            "frontend_version": VLLM_TPU_VERSION,
+            "frontend": frontend,
+            "frontend_version": frontend_version,
             "seconds": round(time.time() - started, 3),
         }
         (staging / "meta.json").write_text(
@@ -479,6 +737,91 @@ def mounted_dataset(input_root: Path, handle: str) -> Path:
     if len(matches) == 1:
         return matches[0]
     raise FileNotFoundError(f"Kaggle 没有挂载数据集 {handle}喵")
+
+
+def mounted_teacher_model(input_root: Path) -> Path:
+    """从挂载的私有 Model 中定位固定 revision 的模型目录喵。"""
+    matches: list[Path] = []
+    for manifest_path in Path(input_root).rglob("manifest.json"):
+        try:
+            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if (
+            payload.get("format") == GPU_MODEL_CACHE_FORMAT
+            and payload.get("model") == MODEL_ID
+            and payload.get("revision") == MODEL_REVISION
+        ):
+            matches.append(manifest_path.parent)
+    if len(matches) != 1:
+        raise FileNotFoundError(
+            f"预期挂载一个教师 Model，实际找到 {len(matches)} 个喵"
+        )
+    return matches[0]
+
+
+def mounted_runtime_archive(
+    input_root: Path,
+    min_bytes: int = 1024**3,
+) -> Path:
+    """从 Kernel 输出中定位最大的完整 runtime.zip喵。
+
+    输入:
+        input_root: Kaggle `/kaggle/input` 根目录喵。
+    输出:
+        最大的非空 runtime.zip 路径喵。
+    预期:
+        runtime-upload 与 runtime-artifact 可能同时存在两份副本，任取完整最大一份喵。
+    """
+    matches: list[tuple[int, Path]] = []
+    for path in Path(input_root).rglob("runtime.zip"):
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        if size > min_bytes:
+            matches.append((size, path))
+    if not matches:
+        raise FileNotFoundError("Kernel 输入中没有完整的 runtime.zip喵")
+    size, path = max(matches, key=lambda item: item[0])
+    print(
+        f"[teacher] runtime archive={path}，{size / 1024**3:.2f} GiB喵",
+        flush=True,
+    )
+    return path
+
+
+def mounted_runtime_bundle(
+    input_root: Path,
+    min_bytes: int = 1024**3,
+) -> Path:
+    """从 Kernel 输出中定位最大的完整 runtime.bin喵。
+
+    输入:
+        input_root: Kaggle `/kaggle/input` 根目录喵。
+    输出:
+        最大的非空 runtime.bin 路径喵。
+    预期:
+        kernel 输出与 Dataset 挂载可能同时保留两份副本，任取完整最大一份喵。
+    """
+    matches: list[tuple[int, Path]] = []
+    for path in Path(input_root).rglob(GPU_RUNTIME_BUNDLE_NAME):
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        if size > min_bytes:
+            matches.append((size, path))
+    if not matches:
+        raise FileNotFoundError(
+            f"Kernel 输入中没有完整的 {GPU_RUNTIME_BUNDLE_NAME}喵"
+        )
+    size, path = max(matches, key=lambda item: item[0])
+    print(
+        f"[teacher] runtime bundle={path}，{size / 1024**3:.2f} GiB喵",
+        flush=True,
+    )
+    return path
 
 
 def _find_corpus(input_root: Path, spec: RunSpec) -> Path:
@@ -535,6 +878,9 @@ def validate_completed_done(
         payload.get("corpus_fingerprint") == fingerprint,
         int(payload.get("n_prompts", -1)) == len(rows),
         int(payload.get("n_tokens", -1)) == sum(row.n_tokens for row in rows),
+        payload.get("dtype") == "bfloat16",
+        payload.get("dtype_storage") == "uint16_little_endian_bfloat16",
+        payload.get("backend") == spec.backend,
         payload.get("sink_excluded_from_fit", True) is True,
         payload.get(
             "feature_order", "corpus_row_order_then_token_order"
@@ -604,6 +950,27 @@ def _part_handle(job: Job, shard: Shard) -> str:
     return f"{job.account}/{job.spec.slug}-p{shard.index:04d}"
 
 
+def can_start_next_shard(
+    now: float,
+    deadline: float,
+    previous_shard_seconds: float,
+) -> bool:
+    """判断剩余会话时间能否完成下一片。
+
+    输入:
+        now/deadline: 单调时钟的当前值和停止时刻喵。
+        previous_shard_seconds: 上一片从写入到上传完成的实测秒数喵。
+    输出:
+        剩余时间达到上一片耗时 105% 加 120 秒余量时为 True喵。
+    预期:
+        防止会话末尾启动注定做不完的分片，避免丢失未上传的部分产物喵。
+    """
+    if previous_shard_seconds < 0:
+        raise ValueError("上一分片耗时不能小于 0喵")
+    required_seconds = previous_shard_seconds * 1.05 + 120
+    return deadline - now >= required_seconds
+
+
 def _publish_index(
     work_root: Path,
     job: Job,
@@ -630,7 +997,9 @@ def _publish_index(
         "n_prompts": count,
         "n_tokens": int(sum(row.n_tokens for row in rows)),
         "hidden_size": HIDDEN_SIZE,
-        "dtype": "float16",
+        "dtype": "bfloat16",
+        "dtype_storage": "uint16_little_endian_bfloat16",
+        "backend": job.spec.backend,
         "raw_includes_sink": True,
         "sink_excluded_from_fit": True,
         "feature_order": "corpus_row_order_then_token_order",
@@ -712,8 +1081,23 @@ def run_feature_job(
 
     encode = None
     deadline = time.monotonic() + max(60, job.spec.session_seconds - 20 * 60)
+    previous_shard_seconds = None
     for position, shard in enumerate(missing):
-        if encode is not None and time.monotonic() >= deadline:
+        now = time.monotonic()
+        if (
+            encode is not None
+            and previous_shard_seconds is not None
+            and not can_start_next_shard(now, deadline, previous_shard_seconds)
+        ):
+            remaining_minutes = max(0.0, deadline - now) / 60
+            required_minutes = (previous_shard_seconds * 1.05 + 120) / 60
+            print(
+                f"[teacher] 剩余 {remaining_minutes:.1f} 分钟，不足下一片预计需要的 "
+                f"{required_minutes:.1f} 分钟，保留已上传分片并停止喵",
+                flush=True,
+            )
+            return False
+        if encode is not None and now >= deadline:
             print(
                 f"[teacher] 剩余时间不足，保留已上传分片，停止在 {shard.index} 号片前喵",
                 flush=True,
@@ -740,6 +1124,7 @@ def run_feature_job(
                 f"Kaggle 临时盘只剩 {free_bytes / 1024**3:.2f} GiB，"
                 f"本片至少需要 {required_bytes / 1024**3:.2f} GiB喵"
             )
+        shard_started = time.monotonic()
         write_shard(
             target,
             rows,
@@ -748,11 +1133,17 @@ def run_feature_job(
             fingerprint,
             tokenize,
             encode,
-            batch_tokens=32768,
-            tensor_parallel_size=8,
+            batch_tokens=job.spec.batch_tokens,
+            tensor_parallel_size=job.spec.parallel_size,
         )
         sink_sum += validate_shard(target, rows, shard, job.spec, fingerprint)
         publish(handle, target)
+        shard_seconds = time.monotonic() - shard_started
+        previous_shard_seconds = (
+            shard_seconds
+            if previous_shard_seconds is None
+            else max(previous_shard_seconds, shard_seconds)
+        )
         print(f"[teacher] 已上传 {handle}喵", flush=True)
         if target.exists():
             shutil.rmtree(target)
@@ -768,23 +1159,314 @@ def run_feature_job(
 
 
 def _ensure_tokenizer(work_root: Path) -> Path:
-    """从固定 revision 只取 tokenizer.json，并校验构建语料时的 SHA256喵。"""
-    from huggingface_hub import hf_hub_download
+    """获取 tokenizer.json，并校验构建语料时的 SHA256喵。
 
-    path = Path(
-        hf_hub_download(
-            MODEL_ID,
-            "tokenizer.json",
-            revision=MODEL_REVISION,
-            cache_dir=str(work_root / "hf"),
+    输入:
+        work_root: 可写的临时目录；仅在未挂载模型缓存时作为 Hub 缓存喵。
+    输出:
+        已校验 SHA256 的 tokenizer.json 路径喵。
+    预期:
+        GPU runtime 已设置 MOSS_TEACHER_MODEL_PATH 时，只读取挂载模型目录，
+        不导入 huggingface_hub，也不触发任何网络访问喵。
+    """
+    model_directory = os.environ.get("MOSS_TEACHER_MODEL_PATH")
+    if model_directory:
+        path = Path(model_directory) / "tokenizer.json"
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"挂载模型缺少 tokenizer.json：{path}喵"
+            )
+        print(f"[teacher] 使用挂载模型 tokenizer：{path}喵", flush=True)
+    else:
+        from huggingface_hub import hf_hub_download
+
+        path = Path(
+            hf_hub_download(
+                MODEL_ID,
+                "tokenizer.json",
+                revision=MODEL_REVISION,
+                cache_dir=str(work_root / "hf"),
+            )
         )
-    )
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     if digest != TOKENIZER_SHA256:
         raise RuntimeError(
             f"教师分词器 SHA256={digest}，与语料构建版本 {TOKENIZER_SHA256} 不同喵"
         )
     return path
+
+
+def validate_cached_model_directory(directory: Path) -> None:
+    """校验自有模型缓存，确保运行时完全离线且 revision 正确喵。
+
+    输入:
+        directory: 挂载的模型 Dataset 根目录喵。
+    输出:
+        无返回值；配置、tokenizer 与权重索引有效时通过喵。
+    预期:
+        tokenizer SHA256 必须等于语料构建版本，不读取任何网络资源喵。
+    """
+    directory = Path(directory)
+    config_path = directory / "config.json"
+    tokenizer_path = directory / "tokenizer.json"
+    index_path = directory / "model.safetensors.index.json"
+    manifest_path = directory / "manifest.json"
+    for path in (config_path, tokenizer_path, index_path, manifest_path):
+        if not path.is_file():
+            raise FileNotFoundError(f"模型缓存缺少 {path.name}喵")
+    tokenizer_hash = hashlib.sha256(tokenizer_path.read_bytes()).hexdigest()
+    if tokenizer_hash != TOKENIZER_SHA256:
+        raise RuntimeError(
+            f"模型缓存 tokenizer SHA256={tokenizer_hash}，"
+            f"预期 {TOKENIZER_SHA256}喵"
+        )
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if (
+        manifest.get("format") != GPU_MODEL_CACHE_FORMAT
+        or manifest.get("revision") != MODEL_REVISION
+        or manifest.get("tokenizer_sha256") != TOKENIZER_SHA256
+    ):
+        raise RuntimeError("模型缓存 manifest 的 revision/tokenizer 不一致喵")
+    if (config.get("text_config") or {}).get("dtype") != "bfloat16":
+        raise RuntimeError("模型缓存不是 BF16 text_config喵")
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    shards = sorted(set((index.get("weight_map") or {}).values()))
+    missing = [name for name in shards if not (directory / name).is_file()]
+    if missing:
+        raise FileNotFoundError(f"模型缓存缺少权重分片 {missing}喵")
+
+
+def create_transformers_gpu_encoder(
+    max_length: int,
+    model_directory: Path,
+) -> Callable[[list[list[int]]], list[Features]]:
+    """创建双 T4 BF16 Transformers 教师喵。
+
+    输入:
+        max_length: 当前分片最长 token 数喵。
+        model_directory: 自有 Kaggle Dataset 中挂载的固定 revision 模型喵。
+    输出:
+        接收 token ID 行、按原序返回逐 token hidden 的冻结回调喵。
+    预期:
+        Qwen3_5TextModel 以 bfloat16 加载，按层分布到两张 T4；不使用 FP16，
+        也不经过 vLLM 的 compute-capability 检查喵。
+    """
+    import torch
+
+    causal_conv1d = validate_causal_conv1d_runtime()
+    print(
+        f"[teacher] causal_conv1d={causal_conv1d['version']}，"
+        f"CUDA 扩展={causal_conv1d['extension']}喵",
+        flush=True,
+    )
+    from transformers import Qwen3_5TextModel
+
+    if not 0 < max_length <= MAX_TEXT_TOKENS:
+        raise ValueError(f"本片最大长度 {max_length} 超出 1..{MAX_TEXT_TOKENS}喵")
+    device_count = torch.cuda.device_count()
+    if device_count < GPU_TP_SIZE:
+        raise RuntimeError(
+            f"Transformers 教师需要 {GPU_TP_SIZE} 张 T4，"
+            f"实际只有 {device_count} 张喵"
+        )
+    validate_cached_model_directory(model_directory)
+    max_memory = {}
+    for index in range(GPU_TP_SIZE):
+        free_bytes, _ = torch.cuda.mem_get_info(index)
+        max_memory[index] = int(free_bytes * 0.90)
+        probe = torch.ones(
+            (8, 8),
+            device=f"cuda:{index}",
+            dtype=torch.bfloat16,
+        )
+        torch.mm(probe, probe)
+        torch.cuda.synchronize(index)
+    print(
+        f"[teacher] 双 T4 BF16 单卡运算预检通过，"
+        f"显存预算={max_memory}喵",
+        flush=True,
+    )
+    print(
+        f"[teacher] 加载 Transformers 文本主干：{model_directory}，"
+        f"device_map=auto，dtype=bfloat16喵",
+        flush=True,
+    )
+    model = Qwen3_5TextModel.from_pretrained(
+        str(model_directory),
+        dtype=torch.bfloat16,
+        device_map="auto",
+        max_memory=max_memory,
+        low_cpu_mem_usage=True,
+        local_files_only=True,
+        trust_remote_code=False,
+        attn_implementation="sdpa",
+    )
+    model.eval()
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+    if model.dtype != torch.bfloat16:
+        raise RuntimeError(f"模型 dtype={model.dtype}，预期 bfloat16喵")
+    device_types = {parameter.device.type for parameter in model.parameters()}
+    if device_types != {"cuda"}:
+        raise RuntimeError(
+            f"模型参数没有全部留在 GPU，实际设备类型={device_types}喵"
+        )
+    used_devices = {
+        parameter.device.index for parameter in model.parameters()
+    }
+    if used_devices != set(range(GPU_TP_SIZE)):
+        raise RuntimeError(
+            f"模型没有覆盖双 T4，实际设备={used_devices}喵"
+        )
+    fp16_parameters = [
+        name
+        for name, parameter in model.named_parameters()
+        if parameter.dtype == torch.float16
+    ]
+    if fp16_parameters:
+        raise RuntimeError(
+            f"模型出现 FP16 参数，拒绝运行：{fp16_parameters[:5]}喵"
+        )
+    input_device = next(model.parameters()).device
+    pad_token_id = getattr(model.config, "pad_token_id", None)
+    if pad_token_id is None:
+        pad_token_id = getattr(model.config, "eos_token_id", 0)
+    if isinstance(pad_token_id, list):
+        pad_token_id = pad_token_id[0]
+    pad_token_id = int(pad_token_id or 0)
+    placement = {
+        index: sum(
+            parameter.numel()
+            for parameter in model.parameters()
+            if parameter.device.index == index
+        )
+        for index in range(GPU_TP_SIZE)
+    }
+    print(
+        f"[teacher] Transformers BF16 模型已上双卡："
+        f"参数数={placement}喵",
+        flush=True,
+    )
+    order_verified = False
+    processed_tokens = 0
+    session_started = time.monotonic()
+
+    def forward_indices(token_batches: list[list[int]], indices: list[int]):
+        """按 padding token 预算执行一组前向并保持 indices 对应顺序喵。"""
+        matrices: dict[int, np.ndarray] = {}
+        ordered = sorted(indices, key=lambda index: len(token_batches[index]), reverse=True)
+        position = 0
+        while position < len(ordered):
+            group: list[int] = []
+            used_padded_tokens = 0
+            width = 0
+            while position + len(group) < len(ordered):
+                candidate = ordered[position + len(group)]
+                candidate_width = max(width, len(token_batches[candidate]))
+                candidate_used = candidate_width * (len(group) + 1)
+                if group and candidate_used > DEFAULT_GPU_BATCH_TOKENS:
+                    break
+                group.append(candidate)
+                width = candidate_width
+                used_padded_tokens = candidate_used
+            if not group:
+                group = [ordered[position]]
+                width = len(token_batches[group[0]])
+                used_padded_tokens = width
+            input_ids = torch.full(
+                (len(group), width),
+                pad_token_id,
+                dtype=torch.long,
+                device=input_device,
+            )
+            attention_mask = torch.zeros(
+                (len(group), width),
+                dtype=torch.long,
+                device=input_device,
+            )
+            for local_index, batch_index in enumerate(group):
+                length = len(token_batches[batch_index])
+                input_ids[local_index, :length] = torch.tensor(
+                    token_batches[batch_index],
+                    dtype=torch.long,
+                    device=input_device,
+                )
+                attention_mask[local_index, :length] = 1
+            with torch.inference_mode():
+                output = model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    use_cache=False,
+                    return_dict=True,
+                )
+                states = output.last_hidden_state
+                if states.dtype == torch.float16:
+                    raise RuntimeError("教师前向返回了 FP16 hidden，拒绝继续喵")
+                # 先按 BF16 回传可将 PCIe 数据量减半，再在 CPU 精确展开到 FP32喵。
+                states = states.cpu()
+            for local_index, batch_index in enumerate(group):
+                length = len(token_batches[batch_index])
+                matrices[batch_index] = (
+                    states[local_index, :length].float().numpy()
+                )
+            position += len(group)
+            effective_tokens = sum(len(token_batches[index]) for index in group)
+            print(
+                f"[teacher] Transformers 微批："
+                f"{len(group)} 条 / 有效 token {effective_tokens:,} / "
+                f"计算槽位 {used_padded_tokens:,} / "
+                f"padding {used_padded_tokens - effective_tokens:,}喵",
+                flush=True,
+            )
+        return [matrices[index] for index in indices]
+
+    def encode(token_batches: list[list[int]]) -> list[Features]:
+        """执行双卡 BF16 前向并立即报告块吞吐喵。"""
+        nonlocal order_verified, processed_tokens
+        started = time.monotonic()
+        if not token_batches or any(not token_ids for token_ids in token_batches):
+            raise ValueError("教师前向输入不能包含空 token 序列喵")
+        indices = list(range(len(token_batches)))
+        matrices = forward_indices(token_batches, indices)
+        for token_ids, hidden in zip(token_batches, matrices):
+            if hidden.shape != (len(token_ids), HIDDEN_SIZE):
+                raise RuntimeError(
+                    f"Transformers 返回 {hidden.shape}，"
+                    f"预期 {(len(token_ids), HIDDEN_SIZE)}喵"
+                )
+        if not order_verified and len(token_batches) > 1:
+            single = forward_indices(token_batches, [0])
+            metrics = validate_batch_parity(
+                [matrices[0]],
+                single,
+                threshold=0.995,
+            )
+            print(
+                f"[teacher] 双卡批次/单条对拍通过："
+                f"{int(metrics['tokens'])} token，"
+                f"平均余弦 {metrics['mean_cosine']:.6f}喵",
+                flush=True,
+            )
+            order_verified = True
+        features = [
+            Features(hidden=hidden, sink=hidden[0].copy())
+            for hidden in matrices
+        ]
+        batch_tokens = sum(len(token_ids) for token_ids in token_batches)
+        processed_tokens += batch_tokens
+        elapsed = max(time.monotonic() - started, 1e-6)
+        session_elapsed = max(time.monotonic() - session_started, 1e-6)
+        print(
+            f"[teacher] 批次完成：{batch_tokens:,} token，"
+            f"本批 {batch_tokens / elapsed:.1f} token/s，"
+            f"累计 {processed_tokens:,} token，"
+            f"会话 {processed_tokens / session_elapsed:.1f} token/s喵",
+            flush=True,
+        )
+        return features
+
+    return encode
 
 
 def create_vllm_encoder(max_length: int) -> Callable[[list[list[int]]], list[Features]]:
@@ -831,7 +1513,7 @@ def create_vllm_encoder(max_length: int) -> Callable[[list[list[int]]], list[Fea
         return data.detach().to(device="cpu", dtype=torch.float32).numpy()
 
     def encode(batches: list[list[int]]) -> list[Features]:
-        """执行一次教师前向，按提示词顺序返回 FP16 隐状态与 FP32 sink喵。"""
+        """执行一次教师前向，按提示词顺序返回待 BF16 落盘的 FP32 数值喵。"""
         nonlocal order_verified, processed_tokens, next_report
         prompts = [{"prompt_token_ids": token_ids} for token_ids in batches]
         pooling_params = PoolingParams(task="token_embed", use_activation=False)
@@ -887,7 +1569,7 @@ def create_vllm_encoder(max_length: int) -> Callable[[list[list[int]]], list[Fea
         for hidden in matrices:
             result.append(
                 Features(
-                    hidden=hidden.astype(np.float16, copy=False),
+                    hidden=hidden.astype(np.float32, copy=False),
                     sink=hidden[0].astype(np.float32, copy=True),
                 )
             )
@@ -972,6 +1654,93 @@ def _runtime_fingerprint() -> None:
     print(f"[teacher] torch={torch.__version__} xla_device={device}喵", flush=True)
 
 
+def _gpu_runtime_fingerprint() -> None:
+    """打印 CUDA、BF16 支持与双卡指纹喵。"""
+    import importlib.metadata
+    import torch
+
+    versions = {}
+    for package in (
+        "torch",
+        "torchvision",
+        "vllm",
+        "transformers",
+        "accelerate",
+        "huggingface-hub",
+        "tokenizers",
+        "safetensors",
+        "kagglehub",
+        "causal_conv1d",
+    ):
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            versions[package] = "missing"
+    print(f"[teacher] GPU runtime versions={versions}喵", flush=True)
+    expected_versions = {
+        "torch": GPU_TORCH_VERSION,
+        "torchvision": GPU_TORCHVISION_VERSION,
+        "vllm": VLLM_GPU_VERSION,
+        "transformers": TRANSFORMERS_VERSION,
+    }
+    mismatches = {
+        name: (versions.get(name), expected)
+        for name, expected in expected_versions.items()
+        if str(versions.get(name, "")).split("+", 1)[0] != expected
+    }
+    if mismatches:
+        raise RuntimeError(f"GPU runtime 缓存版本不匹配：{mismatches}喵")
+    causal_conv1d = validate_causal_conv1d_runtime()
+    print(
+        f"[teacher] causal_conv1d runtime={causal_conv1d}喵",
+        flush=True,
+    )
+    execution = validate_causal_conv1d_bf16_execution()
+    print(
+        f"[teacher] causal_conv1d BF16 对拍通过："
+        f"max_abs={execution['max_absolute']:.6g}，"
+        f"mean_abs={execution['mean_absolute']:.6g}，"
+        f"cos={execution['cosine']:.6f}喵",
+        flush=True,
+    )
+    count = torch.cuda.device_count()
+    if count < 2:
+        raise RuntimeError(f"GPU 教师需要双 T4，实际看到 {count} 张 CUDA 设备喵")
+    capabilities = [
+        torch.cuda.get_device_capability(index) for index in range(count)
+    ]
+    bf16_mode = "supported" if torch.cuda.is_bf16_supported() else "unsupported"
+    devices = []
+    for index in range(count):
+        free_bytes, total_bytes = torch.cuda.mem_get_info(index)
+        devices.append(
+            {
+                "index": index,
+                "name": torch.cuda.get_device_name(index),
+                "capability": ".".join(str(value) for value in capabilities[index]),
+                "free_gib": round(free_bytes / 1024**3, 2),
+                "total_gib": round(total_bytes / 1024**3, 2),
+            }
+        )
+    print(
+        f"[teacher] cuda={torch.version.cuda} bf16={bf16_mode} "
+        f"devices={devices}喵",
+        flush=True,
+    )
+    try:
+        from transformers import Qwen3_5TextModel
+    except Exception as error:
+        raise RuntimeError(
+            "Transformers GPU runtime 导入预检失败："
+            f"{type(error).__name__}: {error}喵"
+        ) from error
+    print(
+        f"[teacher] runtime 导入预检通过："
+        f"Qwen3_5TextModel={Qwen3_5TextModel.__name__}喵",
+        flush=True,
+    )
+
+
 def _runtime_install_and_restart() -> None:
     """在 Kaggle 临时盘建独立 venv、固定引擎版本后重启当前脚本喵。"""
     if sys.version_info[:2] != (3, 12):
@@ -1023,15 +1792,700 @@ def _runtime_install_and_restart() -> None:
     os.execve(str(python), [str(python), str(Path(__file__).resolve()), "--runtime"], environment)
 
 
-def _publish_dataset(handle: str, directory: Path) -> None:
-    """上传一个只含教师缓存文件的私有 Kaggle 数据集版本喵。"""
-    import kagglehub
+def restore_sanitized_runtime_paths(directory: Path) -> int:
+    """按 dist-info/RECORD 恢复旧 archive 中被替换的包文件路径喵。
 
-    kagglehub.dataset_upload(
-        handle,
-        str(directory),
-        version_notes=f"{CACHE_FORMAT}: {directory.name}",
+    输入:
+        directory: 已完整解压到本地盘的 GPU runtime 根目录喵。
+    输出:
+        实际恢复的普通文件数量喵。
+    预期:
+        先关闭全部 RECORD 文件再重命名，最后删除空目录，避免空 dist-info
+        被 importlib.metadata 识别为无版本发行版喵。
+    """
+    directory = Path(directory)
+    pairs: list[tuple[Path, Path]] = []
+    for record in sorted(directory.rglob("*.dist-info/RECORD")):
+        with record.open("r", encoding="utf-8", newline="") as handle:
+            for row in csv.reader(handle):
+                if not row:
+                    continue
+                original = row[0]
+                path = PurePosixPath(original)
+                if (
+                    not original
+                    or path.is_absolute()
+                    or ".." in path.parts
+                    or "\\" in original
+                ):
+                    continue
+                sanitized = LEGACY_RUNTIME_UNSAFE_NAME.sub("_", original)
+                if sanitized == original:
+                    continue
+                source = directory / PurePosixPath(sanitized)
+                target = directory / path
+                if not source.is_file():
+                    continue
+                if target.exists():
+                    raise FileExistsError(
+                        f"恢复 runtime 路径时目标已存在：{target}喵"
+                    )
+                pairs.append((source, target))
+    restored = 0
+    for source, target in pairs:
+        if not source.is_file():
+            raise FileNotFoundError(f"待恢复 runtime 路径已消失：{source}喵")
+        if target.exists():
+            raise FileExistsError(
+                f"恢复 runtime 路径时目标已存在：{target}喵"
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source.rename(target)
+        restored += 1
+    directories = sorted(
+        (path for path in directory.rglob("*") if path.is_dir()),
+        key=lambda path: len(path.parts),
+        reverse=True,
     )
+    for path in directories:
+        try:
+            path.rmdir()
+        except OSError:
+            pass
+    print(
+        f"[teacher] runtime 原始包路径恢复完成：{restored} 个文件喵",
+        flush=True,
+    )
+    return restored
+
+
+def validate_runtime_executable_metadata(members: Sequence[zipfile.ZipInfo]) -> int:
+    """检查 runtime 归档中可执行文件的 Unix 权限元数据喵。
+
+    输入:
+        members: runtime.zip 的中央目录成员喵。
+    输出:
+        带 Unix 可执行权限位的普通文件数量喵。
+    预期:
+        ptxas 必须存在且至少允许文件所有者执行，否则在 GPU 模型加载前失败喵。
+    """
+    ptxas = next(
+        (member for member in members if member.filename == GPU_RUNTIME_PTXAS),
+        None,
+    )
+    if ptxas is None:
+        raise RuntimeError(
+            f"runtime archive 缺少 {GPU_RUNTIME_PTXAS}，拒绝进入 GPU 模型加载喵"
+        )
+    ptxas_mode = (ptxas.external_attr >> 16) & 0o777
+    if ptxas_mode & 0o100 == 0:
+        raise RuntimeError(
+            f"runtime archive 的 {GPU_RUNTIME_PTXAS} 缺少 Unix 执行位，"
+            "需要先修复 runtime archive喵"
+        )
+    return sum(
+        1
+        for member in members
+        if not member.is_dir()
+        and ((member.external_attr >> 16) & 0o111)
+    )
+
+
+def validate_runtime_ptxas(runtime_directory: Path) -> str:
+    """在加载 9B 权重前实际执行 runtime 自带的 ptxas喵。
+
+    输入:
+        runtime_directory: 已解压并恢复执行权限的 GPU runtime 根目录喵。
+    输出:
+        ptxas 版本输出的第一行非空文本喵。
+    预期:
+        文件缺失、无执行权限、ABI 不兼容或返回非零时立即抛错喵。
+    """
+    ptxas = Path(runtime_directory) / GPU_RUNTIME_PTXAS
+    if not ptxas.is_file():
+        raise FileNotFoundError(f"GPU runtime 缺少 ptxas：{ptxas}喵")
+    result = subprocess.run(
+        [str(ptxas), "--version"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    output = (result.stdout or result.stderr).strip()
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"GPU runtime 的 ptxas --version 失败，exit={result.returncode}："
+            f"{output[-2000:]}喵"
+        )
+    version = next((line.strip() for line in output.splitlines() if line.strip()), "")
+    if not version:
+        raise RuntimeError("GPU runtime 的 ptxas --version 没有输出喵")
+    print(f"[teacher] ptxas 预检通过：{version}喵", flush=True)
+    return version
+
+
+def extract_runtime_archive(
+    archive: Path,
+    destination: Path | None = None,
+    *,
+    report_seconds: float = 5.0,
+) -> Path:
+    """把单文件 runtime archive 顺序解压到本地盘并报告进度喵。
+
+    输入:
+        archive: Kernel 输出中挂载的 runtime.zip喵。
+        destination: 本地目标目录；默认使用 Kaggle 临时盘喵。
+        report_seconds: 进度报告的最大时间间隔喵。
+    输出:
+        包含 manifest.json 的本地 runtime 根目录喵。
+    预期:
+        拒绝绝对路径与父目录跳转，压缩成员按顺序读取，不经过展开 Dataset FUSE喵。
+    """
+    archive = Path(archive)
+    destination = Path(
+        destination or "/kaggle/tmp/moss-teacher-runtime-extracted"
+    )
+    completed = destination / ".extract-complete"
+    if completed.is_file() and (destination / "manifest.json").is_file():
+        print(f"[teacher] 复用本地 runtime archive：{destination}喵", flush=True)
+        return destination
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+    started = time.monotonic()
+    copied = 0
+    files = 0
+    last_report_time = started
+    with zipfile.ZipFile(archive) as payload:
+        members = payload.infolist()
+        executable_files = validate_runtime_executable_metadata(members)
+        total_bytes = sum(
+            member.file_size for member in members if not member.is_dir()
+        )
+        print(
+            f"[teacher] 解压 runtime archive：{archive}，"
+            f"{total_bytes / 1024**3:.2f} GiB，{len(members)} 项，"
+            f"{executable_files} 个可执行文件喵",
+            flush=True,
+        )
+        for member in members:
+            relative = Path(member.filename)
+            if (
+                not member.filename
+                or relative.is_absolute()
+                or ".." in relative.parts
+            ):
+                raise ValueError(
+                    f"runtime archive 含非法路径：{member.filename!r}喵"
+                )
+            target = destination / relative
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                mode = (member.external_attr >> 16) & 0o777
+                if mode:
+                    target.chmod(mode)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with payload.open(member) as input_file, target.open("wb") as output_file:
+                while True:
+                    block = input_file.read(8 * 1024**2)
+                    if not block:
+                        break
+                    output_file.write(block)
+                    copied += len(block)
+                    now = time.monotonic()
+                    if now - last_report_time >= report_seconds:
+                        print(
+                            f"[teacher] runtime 解压进度："
+                            f"{copied / 1024**3:.2f}/"
+                            f"{total_bytes / 1024**3:.2f} GiB，"
+                            f"{files} 个文件喵",
+                            flush=True,
+                        )
+                        last_report_time = now
+            mode = (member.external_attr >> 16) & 0o777
+            if mode:
+                target.chmod(mode)
+            files += 1
+    restored = restore_sanitized_runtime_paths(destination)
+    if not (destination / "manifest.json").is_file():
+        raise RuntimeError("runtime archive 解压后缺少 manifest.json喵")
+    completed.write_text(
+        json.dumps(
+            {
+                "bytes": copied,
+                "files": files,
+                "restored_paths": restored,
+                "seconds": round(time.monotonic() - started, 3),
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(
+        f"[teacher] runtime archive 解压完成："
+        f"{copied / 1024**3:.2f} GiB，{files} 个文件喵",
+        flush=True,
+    )
+    return destination
+
+
+def extract_runtime_bundle(
+    bundle: Path,
+    destination: Path | None = None,
+    *,
+    report_seconds: float = 5.0,
+) -> Path:
+    """把 runtime.bin 头部之后的 tar 流顺序解压到本地盘喵。
+
+    输入:
+        bundle: Dataset 或 Kernel 输出中挂载的 runtime.bin喵。
+        destination: 本地目标目录；默认使用 Kaggle 临时盘喵。
+        report_seconds: 进度报告的最大时间间隔喵。
+    输出:
+        包含 manifest.json 的本地 runtime 根目录喵。
+    预期:
+        只读一次单文件流；头部之后按 tar 成员原样恢复路径与权限位，
+        拒绝绝对路径、父目录跳转、符号链接和硬链接喵。
+    """
+    bundle = Path(bundle)
+    destination = Path(
+        destination or "/kaggle/tmp/moss-teacher-runtime-extracted"
+    )
+    completed = destination / ".extract-complete"
+    if completed.is_file() and (destination / "manifest.json").is_file():
+        print(f"[teacher] 复用本地 runtime bundle：{destination}喵", flush=True)
+        return destination
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+    started = time.monotonic()
+    copied = 0
+    files = 0
+    executables = 0
+    last_report_time = started
+    with bundle.open("rb") as raw:
+        magic = raw.read(len(GPU_RUNTIME_BUNDLE_MAGIC))
+        if magic != GPU_RUNTIME_BUNDLE_MAGIC:
+            raise RuntimeError(f"{bundle} 缺少 runtime.bin 固定头部喵")
+        print(f"[teacher] 解压 runtime bundle：{bundle}喵", flush=True)
+        with tarfile.open(fileobj=raw, mode="r|") as archive:
+            for member in archive:
+                relative = PurePosixPath(member.name)
+                if (
+                    not member.name
+                    or relative.is_absolute()
+                    or ".." in relative.parts
+                    or "\\" in member.name
+                ):
+                    raise ValueError(
+                        f"runtime bundle 含非法路径：{member.name!r}喵"
+                    )
+                target = destination / relative
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    mode = member.mode & 0o777
+                    if mode:
+                        target.chmod(mode)
+                    continue
+                if member.issym() or member.islnk():
+                    raise RuntimeError(
+                        f"runtime bundle 含链接成员：{member.name}喵"
+                    )
+                if not member.isfile():
+                    raise RuntimeError(
+                        f"runtime bundle 含非普通文件成员：{member.name}喵"
+                    )
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source = archive.extractfile(member)
+                if source is None:
+                    raise RuntimeError(
+                        f"runtime bundle 成员无法读取：{member.name}喵"
+                    )
+                with source, target.open("wb") as output_file:
+                    while True:
+                        block = source.read(8 * 1024**2)
+                        if not block:
+                            break
+                        output_file.write(block)
+                        copied += len(block)
+                        now = time.monotonic()
+                        if now - last_report_time >= report_seconds:
+                            print(
+                                f"[teacher] runtime 解压进度："
+                                f"{copied / 1024**3:.2f} GiB，"
+                                f"{files} 个文件喵",
+                                flush=True,
+                            )
+                            last_report_time = now
+                mode = member.mode & 0o777
+                if mode:
+                    target.chmod(mode)
+                if mode & 0o111:
+                    executables += 1
+                files += 1
+    if not (destination / "manifest.json").is_file():
+        raise RuntimeError("runtime bundle 解压后缺少 manifest.json喵")
+    completed.write_text(
+        json.dumps(
+            {
+                "bytes": copied,
+                "files": files,
+                "executables": executables,
+                "seconds": round(time.monotonic() - started, 3),
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(
+        f"[teacher] runtime bundle 解压完成：{copied / 1024**3:.2f} GiB，"
+        f"{files} 个文件，{executables} 个可执行喵",
+        flush=True,
+    )
+    return destination
+
+
+def materialize_runtime(
+    source: Path,
+    destination: Path | None = None,
+    *,
+    report_seconds: float = 5.0,
+) -> Path:
+    """把只读 Dataset 中的 runtime 树复制到本地盘并持续报告进度喵。
+
+    输入:
+        source: 已展开的 runtime 根目录喵。
+        destination: 本地目标目录；默认使用 Kaggle 临时盘喵。
+        report_seconds: 每经过多少秒至少报告一次喵。
+    输出:
+        复制完成并含有 manifest.json 的本地 runtime 根目录喵。
+    预期:
+        使用系统快速复制，并由后台线程按目标文件大小持续报告进度喵。
+    """
+    source = Path(source)
+    destination = Path(
+        destination or "/kaggle/tmp/moss-teacher-runtime-local"
+    )
+    manifest = source / "manifest.json"
+    if not manifest.is_file():
+        raise FileNotFoundError(f"runtime 源目录缺少 {manifest}喵")
+    completed = destination / ".copy-complete"
+    if completed.is_file() and (destination / "manifest.json").is_file():
+        print(f"[teacher] 复用本地 runtime：{destination}喵", flush=True)
+        return destination
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+    started = time.monotonic()
+    copied = 0
+    files = 0
+    current_target = ""
+    state_lock = threading.Lock()
+    stop_reporter = threading.Event()
+    print(f"[teacher] 复制 runtime 到本地盘：{source} -> {destination}喵", flush=True)
+
+    def report_progress() -> None:
+        """每 5 秒报告已完成字节与当前文件大小喵。"""
+        last_reported = -1
+        while not stop_reporter.wait(report_seconds):
+            with state_lock:
+                completed = copied
+                active = current_target
+                count = files
+            active_bytes = 0
+            if active:
+                try:
+                    active_bytes = Path(active).stat().st_size
+                except OSError:
+                    pass
+            total = completed + active_bytes
+            if total != last_reported:
+                print(
+                    f"[teacher] runtime 复制进度："
+                    f"{total / 1024**3:.2f} GiB，{count} 个文件喵",
+                    flush=True,
+                )
+                last_reported = total
+
+    reporter = threading.Thread(
+        target=report_progress,
+        name="runtime-copy-progress",
+        daemon=True,
+    )
+    reporter.start()
+    try:
+        for current_root, directory_names, file_names in os.walk(source):
+            directory_names.sort()
+            file_names.sort()
+            current_root = Path(current_root)
+            relative_root = current_root.relative_to(source)
+            target_root = destination / relative_root
+            target_root.mkdir(parents=True, exist_ok=True)
+            for file_name in file_names:
+                path = current_root / file_name
+                target = target_root / file_name
+                with state_lock:
+                    current_target = str(target)
+                shutil.copyfile(path, target)
+                copied_bytes = target.stat().st_size
+                with state_lock:
+                    copied += copied_bytes
+                    files += 1
+                    current_target = ""
+                try:
+                    target.chmod(path.stat().st_mode)
+                except OSError:
+                    pass
+    finally:
+        stop_reporter.set()
+        reporter.join(timeout=1)
+    if not (destination / "manifest.json").is_file():
+        raise RuntimeError("runtime 复制完成但缺少 manifest.json喵")
+    completed.write_text(
+        json.dumps(
+            {
+                "bytes": copied,
+                "files": files,
+                "seconds": round(time.monotonic() - started, 3),
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(
+        f"[teacher] runtime 本地复制完成：{copied / 1024**3:.2f} GiB，"
+        f"{files} 个文件喵",
+        flush=True,
+    )
+    return destination
+
+
+def _gpu_runtime_mount_and_restart(
+    runtime_directory: Path,
+    model_directory: Path,
+) -> None:
+    """挂载自有运行时与模型 Dataset 后重启，不执行 pip喵。"""
+    runtime_directory = Path(runtime_directory)
+    model_directory = Path(model_directory)
+    if runtime_directory.is_file():
+        if runtime_directory.name == GPU_RUNTIME_BUNDLE_NAME:
+            runtime_directory = extract_runtime_bundle(runtime_directory)
+        else:
+            runtime_directory = extract_runtime_archive(runtime_directory)
+    else:
+        manifest_path = runtime_directory / "manifest.json"
+        if not manifest_path.is_file():
+            archives = [
+                path
+                for path in (
+                    runtime_directory / GPU_RUNTIME_BUNDLE_NAME,
+                    runtime_directory / "runtime.zip",
+                    runtime_directory / "archive.zip",
+                )
+                if path.is_file()
+            ]
+            if len(archives) != 1:
+                raise FileNotFoundError(
+                    f"runtime Dataset 应包含唯一 {GPU_RUNTIME_BUNDLE_NAME}，"
+                    f"实际 {[path.name for path in archives]}喵"
+                )
+            if archives[0].name == GPU_RUNTIME_BUNDLE_NAME:
+                runtime_directory = extract_runtime_bundle(archives[0])
+            else:
+                runtime_directory = extract_runtime_archive(archives[0])
+    manifest = runtime_directory / "manifest.json"
+    if not manifest.is_file():
+        raise FileNotFoundError(f"运行时缓存缺少 {manifest}喵")
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    probe = payload.get("probe") or {}
+    expected = {
+        "torch": GPU_TORCH_VERSION,
+        "torchvision": GPU_TORCHVISION_VERSION,
+        "vllm": VLLM_GPU_VERSION,
+        "transformers": TRANSFORMERS_VERSION,
+    }
+    mismatches = {
+        name: (probe.get(name), version)
+        for name, version in expected.items()
+        if str(probe.get(name, "")).split("+", 1)[0] != version
+    }
+    if payload.get("format") != GPU_RUNTIME_CACHE_FORMAT or mismatches:
+        raise RuntimeError(
+            f"运行时缓存 manifest 不匹配：format="
+            f"{payload.get('format')}，versions={mismatches}喵"
+        )
+    if str(runtime_directory).startswith("/kaggle/input/"):
+        runtime_directory = materialize_runtime(runtime_directory)
+    validate_runtime_ptxas(runtime_directory)
+    validate_cached_model_directory(model_directory)
+    environment = os.environ.copy()
+    prior_pythonpath = environment.get("PYTHONPATH")
+    environment["PYTHONPATH"] = (
+        str(runtime_directory)
+        if not prior_pythonpath
+        else str(runtime_directory) + os.pathsep + prior_pythonpath
+    )
+    library_paths = [
+        str(path)
+        for path in sorted((runtime_directory / "nvidia").glob("*/lib"))
+        if path.is_dir()
+    ]
+    torch_lib = runtime_directory / "torch" / "lib"
+    if torch_lib.is_dir():
+        library_paths.insert(0, str(torch_lib))
+    triton_lib = runtime_directory / "triton" / "backends" / "nvidia" / "lib"
+    if triton_lib.is_dir():
+        library_paths.insert(0, str(triton_lib))
+    prior_library_path = environment.get("LD_LIBRARY_PATH")
+    if prior_library_path:
+        library_paths.append(prior_library_path)
+    if library_paths:
+        environment["LD_LIBRARY_PATH"] = os.pathsep.join(library_paths)
+    environment["MOSS_TEACHER_GPU_RUNTIME"] = "1"
+    environment["MOSS_TEACHER_MODEL_PATH"] = str(model_directory)
+    environment["TRITON_PTXAS_PATH"] = str(
+        runtime_directory / GPU_RUNTIME_PTXAS
+    )
+    environment["HF_HUB_OFFLINE"] = "1"
+    environment["TRANSFORMERS_OFFLINE"] = "1"
+    environment["VLLM_CACHE_ROOT"] = "/kaggle/tmp/moss-teacher-vllm-cache"
+    environment["TRITON_CACHE_DIR"] = "/kaggle/tmp/moss-teacher-triton-cache"
+    environment["TORCHINDUCTOR_CACHE_DIR"] = "/kaggle/tmp/moss-teacher-inductor-cache"
+    environment["TOKENIZERS_PARALLELISM"] = "false"
+    environment["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    environment["PYTHONUNBUFFERED"] = "1"
+    print(
+        f"[teacher] 挂载自有缓存重启：runtime={runtime_directory}，"
+        f"model={model_directory}喵",
+        flush=True,
+    )
+    os.execve(
+        sys.executable,
+        [sys.executable, str(Path(__file__).resolve()), "--runtime"],
+        environment,
+    )
+
+
+def _publish_dataset(handle: str, directory: Path) -> None:
+    """创建或更新私有教师分片 Dataset喵。
+
+    输入:
+        handle: 当前账号下的 owner/slug，不带版本号喵。
+        directory: 只含 teacher.raw、sink_sum.npy 和 meta.json 的目录喵。
+    输出:
+        无返回值；Kaggle 返回非空 ref 时视为调用成功喵。
+    预期:
+        使用缓存构建器已经验证可用的 Kaggle API，而不是另写上传协议喵。
+    """
+    from kaggle.api.kaggle_api_extended import KaggleApi
+    from requests import HTTPError
+
+    directory = Path(directory)
+    if not directory.is_dir():
+        raise FileNotFoundError(f"待上传目录不存在：{directory}喵")
+    metadata = {
+        "title": directory.name,
+        "id": handle,
+        "licenses": [{"name": "CC0-1.0"}],
+    }
+    (directory / "dataset-metadata.json").write_text(
+        json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    api = KaggleApi()
+    api.authenticate()
+    try:
+        api.dataset_status(handle)
+        exists = True
+    except HTTPError as error:
+        if error.response is None or error.response.status_code not in (403, 404):
+            raise
+        exists = False
+    version_notes = f"{CACHE_FORMAT}: {directory.name}"
+    if exists:
+        response = api.dataset_create_version(
+            str(directory),
+            version_notes=version_notes,
+            quiet=False,
+            convert_to_csv=False,
+            dir_mode="skip",
+        )
+    else:
+        response = api.dataset_create_new(
+            str(directory),
+            public=False,
+            quiet=False,
+            convert_to_csv=False,
+            dir_mode="skip",
+        )
+    if response.error:
+        raise RuntimeError(f"创建教师 Dataset 失败：{response.error}喵")
+    if not response.ref:
+        raise RuntimeError(
+            f"创建教师 Dataset 未返回引用：{response.status}喵"
+        )
+    print(
+        f"[teacher] Dataset 创建响应：{response.ref}，"
+        f"status={response.status}，notes={version_notes}喵",
+        flush=True,
+    )
+
+
+def runtime_preflight(input_root: Path | None = None) -> int:
+    """在 CPU 上解压挂载的 runtime.bin 并校验清单、版本与 ptxas喵。
+
+    输入:
+        input_root: Kaggle `/kaggle/input` 根目录喵。
+    输出: 成功返回 0，失败抛出包含具体阶段的人话异常喵。
+    预期:
+        不导入教师权重、不启动 GPU；只验证单文件流可解、manifest 指纹一致、
+        ptxas 可执行，作为 GPU 任务前的独立门禁喵。
+    """
+    bundle = mounted_runtime_bundle(Path(input_root or "/kaggle/input"))
+    destination = extract_runtime_bundle(
+        bundle,
+        Path("/kaggle/tmp/moss-runtime-preflight"),
+    )
+    manifest_path = destination / "manifest.json"
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    probe = payload.get("probe") or {}
+    expected = {
+        "torch": GPU_TORCH_VERSION,
+        "torchvision": GPU_TORCHVISION_VERSION,
+        "vllm": VLLM_GPU_VERSION,
+        "transformers": TRANSFORMERS_VERSION,
+    }
+    mismatches = {
+        name: (probe.get(name), version)
+        for name, version in expected.items()
+        if str(probe.get(name, "")).split("+", 1)[0] != version
+    }
+    if payload.get("format") != GPU_RUNTIME_CACHE_FORMAT or mismatches:
+        raise RuntimeError(
+            f"runtime.bin manifest 不匹配：format={payload.get('format')}，"
+            f"versions={mismatches}喵"
+        )
+    ptxas_version = validate_runtime_ptxas(destination)
+    print(
+        "[teacher] RUNTIME_PREFLIGHT_RESULT="
+        + json.dumps(
+            {
+                "bundle": str(bundle),
+                "bundle_bytes": bundle.stat().st_size,
+                "runtime_dir": str(destination),
+                "format": payload.get("format"),
+                "probe": probe,
+                "ptxas": ptxas_version,
+            },
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
+    return 0
 
 
 def runtime_main() -> int:
@@ -1039,22 +2493,76 @@ def runtime_main() -> int:
     config = json.loads(RUNTIME_CONFIG_JSON)
     if not config:
         raise RuntimeError("运行配置为空，请用本地启动器推送脚本喵")
+    if config.get("runtime_preflight"):
+        return runtime_preflight()
+    print(
+        f"[teacher] 读取运行配置：backend={config.get('backend', 'tpu')}，"
+        f"corpus={config.get('corpus')}，"
+        f"version={config.get('corpus_version')}喵",
+        flush=True,
+    )
     started = time.time()
     spec = RunSpec(
         corpus=str(config["corpus"]),
         corpus_version=int(config["corpus_version"]),
         shard_bytes=int(config["shard_bytes"]),
         session_seconds=int(config["session_seconds"]),
+        backend=str(config.get("backend", "tpu")),
+        gpu_batch_tokens=int(
+            config.get("gpu_batch_tokens", DEFAULT_GPU_BATCH_TOKENS)
+        ),
+        runtime_cache=config.get("runtime_cache"),
+        model_cache=config.get("model_cache"),
+        runtime_kernel=config.get("runtime_kernel"),
     )
     job = Job(spec, str(config["account"]), tuple(config.get("completed_parts", [])))
     input_root = Path("/kaggle/input")
+    print("[teacher] 检查已完成分片与完成索引喵", flush=True)
     if verify_completed_cache(job, input_root):
         print("[teacher] 全量缓存已完成，结束且未安装教师运行时喵", flush=True)
         return 0
-    if os.environ.get("MOSS_TEACHER_RUNTIME_VENV") != "1":
-        _runtime_install_and_restart()
-        raise AssertionError("os.execve 没有替换进程喵")
-    _runtime_fingerprint()
+    if spec.backend == "gpu":
+        if os.environ.get("MOSS_TEACHER_GPU_RUNTIME") != "1":
+            model_root = mounted_teacher_model(input_root)
+            if spec.runtime_kernel:
+                runtime_source = mounted_runtime_bundle(input_root)
+            else:
+                runtime_source = mounted_dataset(
+                    input_root,
+                    str(spec.runtime_cache),
+                )
+            _gpu_runtime_mount_and_restart(runtime_source, model_root)
+            raise AssertionError("os.execve 没有替换进程喵")
+        model_path = Path(os.environ["MOSS_TEACHER_MODEL_PATH"])
+        print("[teacher] GPU runtime import 开始喵", flush=True)
+        _gpu_runtime_fingerprint()
+        print("[teacher] GPU runtime import 完成喵", flush=True)
+        if config.get("gpu_preflight"):
+            print(
+                "[teacher] GPU 门禁通过，按配置在加载 9B 权重前退出喵",
+                flush=True,
+            )
+            return 0
+
+        def encoder_factory(
+            max_length: int,
+        ) -> Callable[[list[list[int]]], list[Features]]:
+            """把自有模型缓存绑定进双 T4 BF16 前向工厂喵。"""
+            print(
+                f"[teacher] Transformers 双卡模型加载开始："
+                f"max_length={max_length}喵",
+                flush=True,
+            )
+            return create_transformers_gpu_encoder(
+                max_length,
+                model_path,
+            )
+    else:
+        if os.environ.get("MOSS_TEACHER_RUNTIME_VENV") != "1":
+            _runtime_install_and_restart()
+            raise AssertionError("os.execve 没有替换进程喵")
+        _runtime_fingerprint()
+        encoder_factory = create_vllm_encoder
     work_root = Path("/kaggle/tmp/moss-teacher-work")
     work_root.mkdir(parents=True, exist_ok=True)
     # 一片失败时仍保留现有已上传产物，下一版本会从已挂载分片继续喵。
@@ -1062,7 +2570,7 @@ def runtime_main() -> int:
         job,
         input_root,
         work_root,
-        create_vllm_encoder,
+        encoder_factory,
         _publish_dataset,
     )
     elapsed = (time.time() - started) / 60
@@ -1112,6 +2620,72 @@ def discover_owned_datasets(api, account: str, prefix: str) -> list[str]:
     return sorted(set(refs))
 
 
+def require_owned_dataset(
+    api,
+    account: str,
+    slug: str,
+    label: str,
+) -> str:
+    """定位一个固定版本且已有非零文件的自有缓存 Dataset喵。"""
+    handle = f"{account}/{slug}"
+    page_token = None
+    while True:
+        response = api.dataset_list_with_response(
+            mine=True,
+            search=slug,
+            page_size=200,
+            page_token=page_token,
+        )
+        for item in response.datasets or []:
+            if str(item.ref) != handle:
+                continue
+            size = int(
+                getattr(item, "total_bytes", None)
+                or getattr(item, "totalBytes", 0)
+            )
+            version = int(
+                getattr(item, "current_version_number", None)
+                or getattr(item, "currentVersionNumber", 0)
+            )
+            if size <= 0 or version <= 0:
+                raise RuntimeError(
+                    f"{label} Dataset {handle} 尚未生成可用文件喵"
+                )
+            return f"{handle}/{version}"
+        page_token = response.next_page_token or None
+        if not page_token:
+            break
+    raise RuntimeError(
+        f"缺少{label} Dataset {handle}；"
+        "请先运行 kaggle_teacher_cache.py 喵"
+    )
+
+
+def require_owned_model(api, account: str) -> str:
+    """确认账号自有私有教师 Model 存在并返回实例引用喵。"""
+    model_ref = f"{account}/{GPU_MODEL_SLUG}"
+    model = api.model_get(model_ref)
+    for instance in model.instances or []:
+        framework = str(getattr(instance, "framework", ""))
+        slug = str(getattr(instance, "slug", ""))
+        if "TRANSFORMERS" not in framework.upper() or slug != GPU_MODEL_INSTANCE:
+            continue
+        version = int(
+            getattr(instance, "version_number", None)
+            or getattr(instance, "versionNumber", 0)
+        )
+        if version <= 0:
+            continue
+        return (
+            f"{model_ref}/{GPU_MODEL_FRAMEWORK}/"
+            f"{GPU_MODEL_INSTANCE}/{version}"
+        )
+    raise RuntimeError(
+        f"缺少教师私有 Model {model_ref}/"
+        f"{GPU_MODEL_FRAMEWORK}/{GPU_MODEL_INSTANCE}喵"
+    )
+
+
 def validate_complete_registry(
     api,
     account: str,
@@ -1144,29 +2718,100 @@ def validate_complete_registry(
     return len(parts)
 
 
-def kernel_metadata(
-    account: str, spec: RunSpec, parts: Sequence[str], done: str | None = None
-) -> dict:
-    """生成 TPU v5e-8 脚本内核元数据并自动挂载语料与续跑分片喵。"""
-    sources = [spec.corpus_ref, *parts]
-    if done:
-        sources.append(done)
+def preflight_kernel_metadata(account: str, runtime_dataset: str) -> dict:
+    """返回纯 CPU 运行时挂载预检 Kernel 元数据喵。
+
+    输入:
+        account: 当前 Kaggle 用户名喵。
+        runtime_dataset: 只含 runtime.bin 的 Dataset handle喵。
+    输出: Kaggle Kernel 元数据字典喵。
+    预期:
+        强制 CPU、关闭 GPU/TPU 与联网，只挂载目标 Dataset喵。
+    """
     return {
-        "id": f"{account}/{spec.slug}",
-        "title": f"MOSS Teacher V{spec.corpus_version}",
+        "id": f"{account}/moss-runtime-mount-preflight",
+        "title": "MOSS Runtime Mount Preflight",
         "code_file": "kaggle_teacher.py",
         "language": "python",
         "kernel_type": "script",
         "is_private": True,
         "enable_gpu": False,
-        "enable_tpu": True,
-        "enable_internet": True,
-        "machine_shape": "TpuV5E8",
+        "enable_tpu": False,
+        "enable_internet": False,
         "docker_image_pinning_type": "latest",
-        "dataset_sources": sources,
+        "dataset_sources": [runtime_dataset],
         "competition_sources": [],
         "kernel_sources": [],
         "model_sources": [],
+    }
+
+
+def gpu_preflight_kernel_metadata(
+    account: str,
+    runtime_cache: str,
+    model_cache: str,
+) -> dict:
+    """返回双 T4 运行时门禁 Kernel 元数据喵。
+
+    输入:
+        account: 当前 Kaggle 用户名喵。
+        runtime_cache: 钉死版本的 Runtime Dataset 引用喵。
+        model_cache: 钉死版本的教师 Model 引用喵。
+    输出: Kaggle Kernel 元数据字典喵。
+    预期:
+        只挂运行时与教师模型；跑完 BF16 与 causal_conv1d 对拍后在加载 9B
+        权重前退出，不生成任何教师特征喵。
+    """
+    return {
+        "id": f"{account}/moss-gpu-runtime-gate",
+        "title": "MOSS GPU Runtime Gate",
+        "code_file": "kaggle_teacher.py",
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": True,
+        "enable_gpu": True,
+        "enable_tpu": False,
+        "enable_internet": False,
+        "machine_shape": GPU_ACCELERATOR,
+        "docker_image_pinning_type": "latest",
+        "dataset_sources": [runtime_cache],
+        "competition_sources": [],
+        "kernel_sources": [],
+        "model_sources": [model_cache],
+    }
+
+
+def kernel_metadata(
+    account: str, spec: RunSpec, parts: Sequence[str], done: str | None = None
+) -> dict:
+    """生成 TPU/GPU 脚本内核元数据并自动挂载语料与续跑分片喵。"""
+    sources = [spec.corpus_ref, *parts]
+    if spec.runtime_cache:
+        sources.append(spec.runtime_cache)
+    if done:
+        sources.append(done)
+    model_sources = [spec.model_cache] if spec.model_cache else []
+    kernel_sources = [spec.runtime_kernel] if spec.runtime_kernel else []
+    return {
+        "id": f"{account}/{spec.slug}",
+        "title": (
+            f"MOSS Teacher GPU V{spec.corpus_version}"
+            if spec.backend == "gpu"
+            else f"MOSS Teacher V{spec.corpus_version}"
+        ),
+        "code_file": "kaggle_teacher.py",
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": True,
+        "enable_gpu": spec.backend == "gpu",
+        "enable_tpu": spec.backend == "tpu",
+        "enable_internet": True,
+        "machine_shape": GPU_ACCELERATOR if spec.backend == "gpu" else "TpuV5E8",
+        "docker_image_pinning_type": "latest",
+        "dataset_sources": sources,
+        "competition_sources": [],
+        "kernel_sources": kernel_sources,
+        "model_sources": model_sources,
     }
 
 
@@ -1200,6 +2845,69 @@ def launch(args: argparse.Namespace) -> int:
     api = KaggleApi()
     api.authenticate()
     account = current_username()
+    if args.runtime_preflight:
+        metadata = preflight_kernel_metadata(
+            account,
+            args.runtime_preflight,
+        )
+        runtime_config = {"runtime_preflight": True}
+        with tempfile.TemporaryDirectory(prefix="moss-runtime-preflight-") as temporary:
+            stage = Path(temporary)
+            stage_kernel(stage, Path(__file__).resolve(), metadata, runtime_config)
+            if args.dry_run:
+                print(json.dumps(metadata, ensure_ascii=False, indent=2))
+                return 0
+            response = api.kernels_push(str(stage), timeout=str(3 * 3600), no_run=False)
+        print(
+            f"已推送 {account}/moss-runtime-mount-preflight "
+            f"v{response.version_number}：{response.url}喵",
+            flush=True,
+        )
+        return 0
+    if args.gpu_preflight:
+        runtime_cache = require_owned_dataset(
+            api,
+            account,
+            GPU_RUNTIME_CACHE_PREFIX,
+            "GPU 运行时缓存",
+        )
+        model_cache = require_owned_model(api, account)
+        metadata = gpu_preflight_kernel_metadata(
+            account,
+            runtime_cache,
+            model_cache,
+        )
+        runtime_config = {
+            "account": account,
+            "corpus": f"{account}/moss-corpus",
+            "corpus_version": 1,
+            "shard_bytes": 1,
+            "session_seconds": 1800,
+            "completed_parts": [],
+            "backend": "gpu",
+            "gpu_batch_tokens": DEFAULT_GPU_BATCH_TOKENS,
+            "runtime_cache": runtime_cache,
+            "model_cache": model_cache,
+            "gpu_preflight": True,
+        }
+        with tempfile.TemporaryDirectory(prefix="moss-gpu-gate-") as temporary:
+            stage = Path(temporary)
+            stage_kernel(stage, Path(__file__).resolve(), metadata, runtime_config)
+            if args.dry_run:
+                print(json.dumps(metadata, ensure_ascii=False, indent=2))
+                return 0
+            response = api.kernels_push(
+                str(stage),
+                timeout=str(1800),
+                acc=GPU_ACCELERATOR,
+                no_run=False,
+            )
+        print(
+            f"已推送 {account}/moss-gpu-runtime-gate "
+            f"v{response.version_number}：{response.url}喵",
+            flush=True,
+        )
+        return 0
     corpus = args.corpus or f"{account}/moss-corpus"
     if "/" not in corpus:
         corpus = f"{account}/{corpus}"
@@ -1207,11 +2915,23 @@ def launch(args: argparse.Namespace) -> int:
     if status != "ready":
         raise RuntimeError(f"语料 {corpus} 状态是 {status}，需要 ready喵")
     version = args.corpus_version or current_version
+    backend = "gpu" if args.gpu else args.backend
+    session_limit_hours = (
+        KAGGLE_GPU_SESSION_HOURS
+        if backend == "gpu"
+        else KAGGLE_TPU_SESSION_HOURS
+    )
     spec = RunSpec(
         corpus=corpus,
         corpus_version=version,
         shard_bytes=max(1, int(args.shard_gib * 1024**3)),
-        session_seconds=min(9 * 3600, max(600, int(args.session_hours * 3600))),
+        session_seconds=min(
+            int(session_limit_hours * 3600),
+            max(600, int(args.session_hours * 3600)),
+        ),
+        backend=backend,
+        gpu_batch_tokens=args.gpu_batch_tokens,
+        runtime_kernel=args.runtime_kernel,
     )
     owned = discover_owned_datasets(api, account, spec.slug)
     done = next((ref for ref in owned if ref == f"{account}/{spec.slug}-done"), None)
@@ -1228,9 +2948,33 @@ def launch(args: argparse.Namespace) -> int:
             raise RuntimeError(f"完成数据集 {done} 当前是 {done_status}喵")
         count = validate_complete_registry(api, account, spec.slug, parts, done)
         print(
-            f"教师缓存已经完成：{done}，{count} 片文件清单齐全，本次不启动 TPU喵"
+            f"教师缓存已经完成：{done}，{count} 片文件清单齐全，"
+            f"本次不启动 {spec.backend.upper()}喵"
         )
         return 0
+    if backend == "gpu":
+        runtime_cache = (
+            None
+            if args.runtime_kernel
+            else require_owned_dataset(
+                api,
+                account,
+                GPU_RUNTIME_CACHE_PREFIX,
+                "GPU 运行时缓存",
+            )
+        )
+        model_cache = require_owned_model(api, account)
+        spec = RunSpec(
+            corpus=spec.corpus,
+            corpus_version=spec.corpus_version,
+            shard_bytes=spec.shard_bytes,
+            session_seconds=spec.session_seconds,
+            backend=spec.backend,
+            gpu_batch_tokens=spec.gpu_batch_tokens,
+            runtime_cache=runtime_cache,
+            model_cache=model_cache,
+            runtime_kernel=args.runtime_kernel,
+        )
     metadata = kernel_metadata(account, spec, parts, done)
     runtime_config = {
         "account": account,
@@ -1239,6 +2983,11 @@ def launch(args: argparse.Namespace) -> int:
         "shard_bytes": spec.shard_bytes,
         "session_seconds": spec.session_seconds,
         "completed_parts": parts,
+        "backend": spec.backend,
+        "gpu_batch_tokens": spec.gpu_batch_tokens,
+        "runtime_cache": spec.runtime_cache,
+        "model_cache": spec.model_cache,
+        "runtime_kernel": spec.runtime_kernel,
     }
     timeout = min(int(args.session_hours * 3600), 9 * 3600)
     with tempfile.TemporaryDirectory(prefix="moss-teacher-kernel-") as temporary:
@@ -1251,7 +3000,7 @@ def launch(args: argparse.Namespace) -> int:
         response = api.kernels_push(
             str(stage),
             timeout=str(timeout),
-            acc="TpuV5E8",
+            acc=GPU_ACCELERATOR if spec.backend == "gpu" else "TpuV5E8",
             no_run=False,
         )
     invalid = getattr(response, "invalidDatasetSources", None)
@@ -1262,7 +3011,8 @@ def launch(args: argparse.Namespace) -> int:
         flush=True,
     )
     print(
-        f"本次自动挂载语料和 {len(parts)} 个已完成分片，TPU 会在后台继续喵",
+        f"本次自动挂载语料和 {len(parts)} 个已完成分片，"
+        f"{spec.backend.upper()} 会在后台继续喵",
         flush=True,
     )
     return 0
@@ -1275,15 +3025,50 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--corpus-version", type=int, help="固定语料版本，默认当前版本")
     parser.add_argument("--shard-gib", type=float, default=DEFAULT_SHARD_GIB)
     parser.add_argument("--session-hours", type=float, default=DEFAULT_SESSION_HOURS)
+    parser.add_argument("--backend", choices=("tpu", "gpu"), default="tpu")
+    parser.add_argument(
+        "--gpu",
+        action="store_true",
+        help="等价于 --backend gpu，使用 Kaggle T4 x2 喵",
+    )
+    parser.add_argument(
+        "--gpu-batch-tokens",
+        type=int,
+        default=DEFAULT_GPU_BATCH_TOKENS,
+        help="GPU 单次前向的全局 token 预算喵",
+    )
+    parser.add_argument("--runtime-kernel",
+        help=(
+            "缓存构建器输出的单文件 runtime Kernel，"
+            "格式 <owner>/<kernel>/<version>"
+        ),
+    )
+    parser.add_argument(
+        "--runtime-preflight",
+        metavar="DATASET",
+        help=(
+            "只挂载该 Dataset 的 runtime.bin 做纯 CPU 解压与指纹预检，"
+            "不启动 GPU喵"
+        ),
+    )
+    parser.add_argument(
+        "--gpu-preflight",
+        action="store_true",
+        help=(
+            "双 T4 上只跑运行时指纹、双卡与 causal_conv1d BF16 对拍，"
+            "加载 9B 权重前退出喵"
+        ),
+    )
     parser.add_argument("--dry-run", action="store_true", help="只显示生成元数据，不推送")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """区分本地一键推送和 Kaggle 内运行时入口喵。"""
-    if "--runtime" in (argv if argv is not None else sys.argv[1:]):
+    arguments = list(argv if argv is not None else sys.argv[1:])
+    if "--runtime" in arguments or RUNTIME_CONFIG_JSON != "{}":
         return runtime_main()
-    return launch(build_parser().parse_args(argv))
+    return launch(build_parser().parse_args(arguments))
 
 
 if __name__ == "__main__":

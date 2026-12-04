@@ -13,6 +13,8 @@ import torch
 
 def _write_fixture(tmp_path: Path) -> tuple[Path, Path, list[list[np.ndarray]]]:
     """写入三条语料、两个教师分片和完成索引，返回挂载根与 rows 路径喵。"""
+    from scripts.kaggle_teacher import bfloat16_bits
+
     input_root = tmp_path / "input"
     corpus = input_root / "moss-corpus"
     corpus.mkdir(parents=True)
@@ -30,10 +32,10 @@ def _write_fixture(tmp_path: Path) -> tuple[Path, Path, list[list[np.ndarray]]]:
     d_out = 4
     per_part = [
         [
-            np.full((3, d_out), 10.0, np.float16),
-            np.full((2, d_out), 20.0, np.float16),
+            np.full((3, d_out), 10.0, np.float32),
+            np.full((2, d_out), 20.0, np.float32),
         ],
-        [np.full((4, d_out), 30.0, np.float16)],
+        [np.full((4, d_out), 30.0, np.float32)],
     ]
     parts = ["owner/moss-teacher-v1-p0001", "owner/moss-teacher-v1-p0002"]
     starts = [0, 2]
@@ -44,12 +46,12 @@ def _write_fixture(tmp_path: Path) -> tuple[Path, Path, list[list[np.ndarray]]]:
     ):
         directory = input_root / handle.split("/")[1]
         directory.mkdir()
-        raw = np.concatenate(per_part[part_index - 1], axis=0)
+        raw = bfloat16_bits(np.concatenate(per_part[part_index - 1], axis=0))
         raw.tofile(directory / "teacher.raw")
         sink_sum = np.full(d_out, float(part_index), dtype=np.float64)
         np.save(directory / "sink_sum.npy", sink_sum)
         meta = {
-            "format": "potatoforge_moss_teacher_cache_v1",
+            "format": "potatoforge_moss_teacher_cache_v2",
             "corpus": "owner/moss-corpus",
             "corpus_version": 1,
             "corpus_fingerprint": fingerprint,
@@ -60,7 +62,8 @@ def _write_fixture(tmp_path: Path) -> tuple[Path, Path, list[list[np.ndarray]]]:
             "lengths": [row["n_tokens"] for row in rows[start:stop]],
             "n_tokens": token_count,
             "hidden_size": d_out,
-            "dtype": "float16",
+            "dtype": "bfloat16",
+            "dtype_storage": "uint16_little_endian_bfloat16",
             "raw_includes_sink": True,
             "sink_excluded_from_fit": True,
             "feature_order": "corpus_row_order_then_token_order",
@@ -77,7 +80,7 @@ def _write_fixture(tmp_path: Path) -> tuple[Path, Path, list[list[np.ndarray]]]:
     done.mkdir()
     np.save(done / "sink.npy", np.full(d_out, 2.0, dtype=np.float32))
     done_payload = {
-        "format": "potatoforge_moss_teacher_cache_v1",
+        "format": "potatoforge_moss_teacher_cache_v2",
         "complete": True,
         "corpus": "owner/moss-corpus",
         "corpus_version": 1,
@@ -85,7 +88,8 @@ def _write_fixture(tmp_path: Path) -> tuple[Path, Path, list[list[np.ndarray]]]:
         "n_prompts": len(rows),
         "n_tokens": sum(row["n_tokens"] for row in rows),
         "hidden_size": d_out,
-        "dtype": "float16",
+        "dtype": "bfloat16",
+        "dtype_storage": "uint16_little_endian_bfloat16",
         "raw_includes_sink": True,
         "parts": [
             {
@@ -162,6 +166,19 @@ def test_sharded_teacher_cache_rejects_done_fingerprint_mismatch(tmp_path: Path)
     with prompts.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps({"id": "x", "text": "new", "n_tokens": 1}) + "\n")
     with pytest.raises(ValueError, match="指纹"):
+        TeacherShardCache.open(input_root, prompts)
+
+
+def test_sharded_teacher_cache_rejects_float16_targets(tmp_path: Path) -> None:
+    """旧 FP16 目标不能静默进入 BF16 训练喵。"""
+    from moss_small_encoder.train.sharded import TeacherShardCache
+
+    input_root, prompts, _ = _write_fixture(tmp_path)
+    meta_path = input_root / "moss-teacher-v1-p0001" / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["dtype"] = "float16"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(ValueError, match="bfloat16"):
         TeacherShardCache.open(input_root, prompts)
 
 

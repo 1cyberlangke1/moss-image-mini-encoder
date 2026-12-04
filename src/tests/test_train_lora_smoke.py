@@ -166,6 +166,7 @@ def _write_teacher_cache(
     prompt_text: str | list[str],
 ) -> Path:
     """写入一条或多条 prompt 和对应的单分片教师缓存喵。"""
+    from scripts.kaggle_teacher import bfloat16_bits
     from tokenizers import Tokenizer
 
     from moss_small_encoder.tokenizer import MOSS_TEMPLATE
@@ -209,11 +210,11 @@ def _write_teacher_cache(
     part.mkdir()
     teacher = np.random.default_rng(7).normal(
         0.0, 0.1, size=(sum(token_counts), 4096)
-    ).astype(np.float16)
-    teacher.tofile(part / "teacher.raw")
+    ).astype(np.float32)
+    bfloat16_bits(teacher).tofile(part / "teacher.raw")
     np.save(part / "sink_sum.npy", np.ones(4096, dtype=np.float64))
     meta = {
-        "format": "potatoforge_moss_teacher_cache_v1",
+        "format": "potatoforge_moss_teacher_cache_v2",
         "corpus": "owner/moss-corpus",
         "corpus_version": 1,
         "corpus_fingerprint": fingerprint,
@@ -224,7 +225,8 @@ def _write_teacher_cache(
         "lengths": token_counts,
         "n_tokens": sum(token_counts),
         "hidden_size": 4096,
-        "dtype": "float16",
+        "dtype": "bfloat16",
+        "dtype_storage": "uint16_little_endian_bfloat16",
         "raw_includes_sink": True,
         "sink_excluded_from_fit": True,
         "feature_order": "corpus_row_order_then_token_order",
@@ -241,7 +243,7 @@ def _write_teacher_cache(
     (done / "done.json").write_text(
         json.dumps(
             {
-                "format": "potatoforge_moss_teacher_cache_v1",
+                "format": "potatoforge_moss_teacher_cache_v2",
                 "complete": True,
                 "corpus": "owner/moss-corpus",
                 "corpus_version": 1,
@@ -249,7 +251,8 @@ def _write_teacher_cache(
                 "n_prompts": len(prompt_texts),
                 "n_tokens": sum(token_counts),
                 "hidden_size": 4096,
-                "dtype": "float16",
+                "dtype": "bfloat16",
+                "dtype_storage": "uint16_little_endian_bfloat16",
                 "raw_includes_sink": True,
                 "parts": [
                     {

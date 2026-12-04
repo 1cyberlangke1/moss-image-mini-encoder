@@ -10,7 +10,9 @@ from typing import BinaryIO, Sequence
 
 import numpy as np
 
-TEACHER_FORMAT = "potatoforge_moss_teacher_cache_v1"
+TEACHER_FORMAT = "potatoforge_moss_teacher_cache_v2"
+TEACHER_DTYPE = "bfloat16"
+TEACHER_DTYPE_STORAGE = "uint16_little_endian_bfloat16"
 
 
 def _sha256_file(path: Path, chunk: int = 1 << 24) -> str:
@@ -57,7 +59,7 @@ class TeacherShardCache:
     """经过 done、meta、指纹和字节数校验的教师分片缓存喵。
 
     输入是 Kaggle 输入根与 prompts.jsonl。
-    输出可按任意 prompt 下标读取 FP16 目标，并可选丢弃每条 token 0 sink。
+    输出可按任意 prompt 下标读取 BF16 目标并展开成 FP32，逐条可选丢弃 token 0 sink。
     预期是全局 prompt 顺序与 done 索引完全一致，任何错位在选择拟合前失败喵。
     """
 
@@ -115,8 +117,12 @@ class TeacherShardCache:
             raise ValueError(f"{done_dir} 的 n_tokens 与 prompts.jsonl 不一致喵")
 
         d_out = int(done.get("hidden_size", -1))
-        if d_out <= 0 or done.get("dtype") != "float16":
-            raise ValueError(f"{done_dir} 的 hidden_size/dtype 不合法喵")
+        if d_out <= 0 or done.get("dtype") != TEACHER_DTYPE:
+            raise ValueError(
+                f"{done_dir} 的 hidden_size/dtype 不合法，必须使用 bfloat16喵"
+            )
+        if done.get("dtype_storage") != TEACHER_DTYPE_STORAGE:
+            raise ValueError(f"{done_dir} 的 BF16 存储格式不受支持喵")
         sink = np.load(done_dir / "sink.npy", allow_pickle=False)
         if sink.shape != (d_out,) or sink.dtype != np.float32:
             raise ValueError(f"{done_dir}/sink.npy 形状或 dtype 不对喵")
@@ -153,6 +159,10 @@ class TeacherShardCache:
                     raise ValueError(f"{directory} 的 lengths 顺序不一致喵")
                 if int(meta.get("hidden_size", -1)) != d_out:
                     raise ValueError(f"{directory} 的 hidden_size 不一致喵")
+                if meta.get("dtype") != TEACHER_DTYPE:
+                    raise ValueError(f"{directory} 的教师 dtype 必须是 bfloat16喵")
+                if meta.get("dtype_storage") != TEACHER_DTYPE_STORAGE:
+                    raise ValueError(f"{directory} 的 BF16 存储格式不一致喵")
                 token_count = int(lengths[start:stop].sum())
                 if int(meta.get("n_tokens", -1)) != token_count:
                     raise ValueError(f"{directory} 的 n_tokens 不一致喵")
@@ -208,7 +218,7 @@ class TeacherShardCache:
                 raise IndexError(f"prompt 下标 {index} 越界喵")
             keep = int(self.lengths[index]) - (1 if drop_first else 0)
             valid_lengths.append(max(0, keep))
-        output = np.empty((sum(valid_lengths), self.d_out), dtype=np.float16)
+        output = np.empty((sum(valid_lengths), self.d_out), dtype=np.float32)
         written = 0
         stride = self.d_out * 2
         for value, keep in zip(prompt_indices, valid_lengths):
@@ -222,9 +232,10 @@ class TeacherShardCache:
             raw = handle.read(keep * stride)
             if len(raw) != keep * stride:
                 raise ValueError(f"prompt {self.prompt_ids[index]} 读取越界喵")
-            output[written : written + keep] = np.frombuffer(
-                raw, dtype="<f2"
-            ).reshape(keep, self.d_out)
+            bits = np.frombuffer(raw, dtype="<u2")
+            output[written : written + keep] = (
+                bits.astype(np.uint32) << np.uint32(16)
+            ).view("<f4").reshape(keep, self.d_out)
             written += keep
         return output
 

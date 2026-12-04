@@ -59,34 +59,40 @@ python src/scripts/quantize_encoder.py \
 
 ---
 
-## 3. Kaggle TPU 教师特征 (`kaggle_teacher.py`)
+## 3. Kaggle TPU/GPU 教师特征 (`kaggle_teacher.py`)
 
-用官方 BF16 `Qwen/Qwen3.5-9B` 在 Kaggle TPU v5e-8 上提取 MOSS 最后一层逐 token 隐状态喵。脚本会固定模型 revision 与 tokenizer SHA256，并核对重分词长度，避免师生样本错位喵。
+用官方 BF16 `Qwen/Qwen3.5-9B` 提取 MOSS 最后一层逐 token 隐状态喵。TPU 后端使用 v5e-8喵。GPU 后端使用 Kaggle T4 x2、vLLM 0.34 TP2 和 `token_embed`，只加载文本主干喵。脚本会固定模型 revision 与 tokenizer SHA256，并核对重分词长度，避免师生样本错位喵。
 
 ### 输入与输出
 
 - 输入是当前账号的 `moss-corpus`，启动前由 Kaggle metadata 自动挂载，不下载训练语料喵。
 - 每片输出 `teacher.raw`、`sink_sum.npy` 和 `meta.json`，随后上传为私有 Kaggle 数据集喵。
-- 全部分片完成后输出 `<账号>/moss-teacher-v<语料版本>-done`，其中 `done.json` 列出连续分片，`sink.npy` 是 FP32 平均 attention sink喵。
-- `teacher.raw` 是连续 `[tokens, 4096]` FP16，包含每行 token 0；拟合时需跳过每行 token 0 并改用完成数据集里的 sink喵。
+- TPU 全部分片完成后输出 `<账号>/moss-teacher-v<语料版本>-done`，GPU 使用独立的 `<账号>/moss-teacher-gpu-v<语料版本>-done` 喵。`done.json` 列出连续分片，`sink.npy` 是 FP32 平均 attention sink喵。
+- `teacher.raw` 是连续 `[tokens, 4096]` BF16，以 little-endian uint16 位模式保存，文件大小仍是每元素 2 字节喵。它包含每行 token 0；拟合时跳过每行 token 0 并改用完成数据集里的 sink喵。
 
 ### 一键运行
 
-```bash
+```powershell
 kaggle auth login
-python src/scripts/kaggle_teacher.py --dry-run
-python src/scripts/kaggle_teacher.py
+python src/scripts/kaggle_teacher_cache.py --dry-run
+python src/scripts/kaggle_teacher_cache.py
+# runtime Dataset 已存在、只需重建模型时：
+python src/scripts/kaggle_teacher_cache.py --reuse-runtime
+python src/scripts/kaggle_teacher.py --gpu --dry-run
+python src/scripts/kaggle_teacher.py --gpu
 ```
 
-登录账号由 `kaggle auth login` 的本地登录态提供，脚本运行时会读取，仓库中不保存用户名喵。命令只查询 Kaggle 元数据并推送脚本，模型权重下载、编译和前向都在 Kaggle TPU 上执行喵。已有完成索引且本地文件清单连续齐全时命令不启动 TPU，否则会挂载并复验全部分片，通过后不安装教师运行时并立即 `exit 0`喵。会话中断后再次运行会自动挂载已经 ready 的分片，并从第一片缺失位置继续喵。
+登录账号由 `kaggle auth login` 的本地登录态提供，脚本运行时会读取，仓库中不保存用户名喵。先在免费 CPU Kernel 中运行缓存构建器，生成账号自己的 `moss-teacher-gpu-runtime-v2` 私有 Dataset 和 `qwen3-5-9b-bf16/Transformers/default` 私有 Model喵。GPU 教师启动时分别作为 Dataset 与 Model source 挂载，不会重新 pip 安装或下载模型喵。
 
-可选参数 `--corpus owner/dataset`、`--corpus-version N`、`--shard-gib 15` 和 `--session-hours 8.25` 用于切换到别的语料或调整单片大小喵。TPU 加速器固定为 `TpuV5E8`，账号从当前 Kaggle 登录态读取，仓库中不保存用户名喵。
+GPU 缓存固定 `torch 2.14.0`、`torchvision 0.29.0`、`transformers 5.21.0`、Accelerate 1.15.0 和 FLA 0.6 喵。Tesla T4 的计算能力为 7.5，vLLM 明确拒绝该设备上的 BF16，因此 GPU 教师使用 `Qwen3_5TextModel`、`torch.bfloat16` 和 Accelerate `device_map="auto"` 把参数分布到两张 T4，不经过 vLLM 喵。前向开始前会在两张卡上实际执行 BF16 矩阵乘法，加载后还会拒绝任何 FP16 参数、CPU 参数或未覆盖双卡的放置结果喵。每个输入块再按 padded token 预算拆成微批并恢复原序，立即打印每批 token/s喵。
+
+可选参数 `--corpus owner/dataset`、`--corpus-version N`、`--shard-gib 15` 和 `--session-hours 12` 用于切换到别的语料或调整单片大小喵。GPU 单会话按 Kaggle 上限最多使用 12 小时，TPU 最多使用 9 小时，运行时仍预留 20 分钟收尾喵。TPU 后端使用 `--backend tpu` 和 `TpuV5E8`，GPU 后端使用 `--backend gpu` 或简写 `--gpu`喵。
 
 ### 顺序校验
 
 读取 `prompts.jsonl` 时保持文件原序，不按长度重新排序喵。分片边界只落在整条提示词之间，`meta.json`、`lengths`、`prompt_ids` 和 raw 写入使用同一份 rows喵。
 
-运行时还会逐项核对 vLLM 输出的 `prompt_token_ids`，并在第一批评测三条样本的批次与单条前向逐 token 余弦喵。任何 token 顺序变化、平均余弦低于 `0.995`、raw 字节数不符或完成索引少片都会中止写入喵。
+TPU 与 GPU 都会逐项核对 vLLM 输出的 `prompt_token_ids`，GPU 还会在第一批比较批量与单条前向的逐 token 余弦喵。任何 token 顺序变化、平均余弦低于 `0.995`、raw 字节数不符或完成索引少片都会中止写入喵。
 
 ---
 

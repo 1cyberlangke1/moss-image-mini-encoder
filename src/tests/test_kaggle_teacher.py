@@ -48,9 +48,16 @@ def test_shards_are_contiguous_and_never_split_prompts() -> None:
 
 
 def test_write_shard_preserves_rows_and_uses_unrounded_sink(tmp_path: Path) -> None:
-    """输入模拟 TPU 输出，校验 raw 行序、FP16 字节和 FP64 sink 累加。"""
+    """输入模拟教师输出，校验 raw 行序、BF16 字节和 FP64 sink 累加喵。"""
     from scripts.kaggle_teacher import (
-        HIDDEN_SIZE, Features, Row, RunSpec, plan_shards, validate_shard, write_shard,
+        HIDDEN_SIZE,
+        Features,
+        Row,
+        RunSpec,
+        bfloat16_bits_to_float32,
+        plan_shards,
+        validate_shard,
+        write_shard,
     )
 
     rows = [Row("id0", "xx", 2), Row("id1", "yyy", 3)]
@@ -62,10 +69,10 @@ def test_write_shard_preserves_rows_and_uses_unrounded_sink(tmp_path: Path) -> N
         return [[len(text)] * len(text) for text in texts]
 
     def encode(ids: list[list[int]]) -> list[Features]:
-        """返回每行 `[tokens, 4096]` FP16 向量及舍入前的 `[4096]` sink。"""
+        """返回每行 `[tokens, 4096]` FP32 数值及舍入前的 `[4096]` sink喵。"""
         return [
             Features(
-                np.full((len(seq), HIDDEN_SIZE), seq[0], dtype=np.float16),
+                np.full((len(seq), HIDDEN_SIZE), seq[0], dtype=np.float32),
                 np.full(HIDDEN_SIZE, seq[0] + 0.0001, dtype=np.float32),
             )
             for seq in ids
@@ -73,11 +80,14 @@ def test_write_shard_preserves_rows_and_uses_unrounded_sink(tmp_path: Path) -> N
 
     target = tmp_path / "part"
     write_shard(target, rows, shard, spec, "corpus-sha", tokenize, encode, 3, 8)
-    feat = np.fromfile(target / "teacher.raw", dtype="<f2").reshape(-1, HIDDEN_SIZE)
+    feat = bfloat16_bits_to_float32(
+        np.fromfile(target / "teacher.raw", dtype="<u2")
+    ).reshape(-1, HIDDEN_SIZE)
     assert feat[:, 0].tolist() == [2.0, 2.0, 3.0, 3.0, 3.0]
     meta = json.loads((target / "meta.json").read_text(encoding="utf-8"))
     assert meta["prompt_ids"] == ["id0", "id1"]
     assert meta["lengths"] == [2, 3]
+    assert meta["dtype"] == "bfloat16"
     assert meta["raw_includes_sink"] is True
     accumulated = validate_shard(target, rows, shard, spec, "corpus-sha")
     assert accumulated.dtype == np.float64
@@ -125,6 +135,448 @@ def test_launch_mounts_owned_parts_and_requires_v5e8() -> None:
     assert kernel_metadata("caller", RunSpec("org/custom-corpus", 4), [])["id"] != meta["id"]
 
 
+def test_gpu_metadata_uses_dual_t4_and_independent_cache_slug() -> None:
+    """GPU 后端预期关闭 TPU、启用 T4x2，并使用独立产物命名喵。"""
+    from scripts.kaggle_teacher import RunSpec, kernel_metadata
+
+    spec = RunSpec(
+        "owner/corpus",
+        1,
+        backend="gpu",
+        gpu_batch_tokens=8192,
+        runtime_cache="caller/moss-teacher-gpu-runtime-v2/3",
+        model_cache="caller/qwen3-5-9b-bf16/Transformers/default/1",
+    )
+    assert spec.slug == "moss-teacher-gpu-v1"
+    meta = kernel_metadata("caller", spec, [])
+    assert meta["id"] == "caller/moss-teacher-gpu-v1"
+    assert meta["enable_gpu"] is True
+    assert meta["enable_tpu"] is False
+    assert meta["machine_shape"] == "NvidiaTeslaT4"
+    assert "caller/moss-teacher-gpu-runtime-v2/3" in meta["dataset_sources"]
+    assert "caller/qwen3-5-9b-bf16/Transformers/default/1" in meta["model_sources"]
+
+
+def test_gpu_metadata_mounts_runtime_kernel_output() -> None:
+    """单文件 runtime 应通过 kernel_sources，而不是展开 Dataset 挂载喵。"""
+    from scripts.kaggle_teacher import RunSpec, kernel_metadata
+
+    spec = RunSpec(
+        "owner/corpus",
+        1,
+        backend="gpu",
+        runtime_kernel="caller/moss-teacher-cache-builder/5",
+        model_cache="caller/qwen3-5-9b-bf16/Transformers/default/1",
+    )
+    meta = kernel_metadata("caller", spec, [])
+    assert meta["kernel_sources"] == ["caller/moss-teacher-cache-builder/5"]
+    assert "caller/moss-teacher-gpu-runtime-v2" not in meta["dataset_sources"]
+
+
+def test_mounted_runtime_archive_selects_largest_copy(tmp_path: Path) -> None:
+    """Kernel 输出同时含两份 archive 时选择最大的完整文件喵。"""
+    from scripts.kaggle_teacher import mounted_runtime_archive
+
+    first = tmp_path / "runtime-upload" / "runtime.zip"
+    second = tmp_path / "runtime-artifact" / "runtime.zip"
+    first.parent.mkdir()
+    second.parent.mkdir()
+    first.write_bytes(b"1234")
+    second.write_bytes(b"1234567")
+    assert mounted_runtime_archive(tmp_path, min_bytes=1) == second
+
+
+def test_mounted_runtime_bundle_selects_largest_copy(tmp_path: Path) -> None:
+    """Kernel 输出同时含两份 runtime.bin 时选择最大的完整文件喵。"""
+    from scripts.kaggle_teacher import mounted_runtime_bundle
+
+    first = tmp_path / "runtime-upload" / "runtime.bin"
+    second = tmp_path / "runtime-artifact" / "runtime.bin"
+    first.parent.mkdir()
+    second.parent.mkdir()
+    first.write_bytes(b"MOSS-RUNTIME-TAR-1\n1234")
+    second.write_bytes(b"MOSS-RUNTIME-TAR-1\n1234567")
+    assert mounted_runtime_bundle(tmp_path, min_bytes=1) == second
+
+
+def test_extract_runtime_bundle_preserves_special_member_names(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """bundle 内方括号、空格、加号成员名必须原样解压并逐字节一致喵。"""
+    import io
+    import tarfile
+
+    from scripts.kaggle_teacher import (
+        GPU_RUNTIME_BUNDLE_MAGIC,
+        extract_runtime_bundle,
+    )
+
+    names = {
+        "manifest.json": b"{}\n",
+        "setuptools/_vendor/jaraco/text/Lorem ipsum.txt": b"lorem\n",
+        "torch-2.14.0+cu130.dist-info/METADATA": b"Name: torch\n",
+        "triton/backends/nvidia/bin/ptxas": b"ptxas\n",
+        (
+            "vllm/model_executor/layers/fused_moe/configs/"
+            "E=128,N=384,device_name=AMD_Instinct_MI300X,"
+            "dtype=fp8_w8a8,block_shape=[128,128].json"
+        ): b"{}\n",
+    }
+    bundle = tmp_path / "runtime.bin"
+    with bundle.open("wb") as raw:
+        raw.write(GPU_RUNTIME_BUNDLE_MAGIC)
+        with tarfile.open(fileobj=raw, mode="w") as archive:
+            for name, data in names.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                info.mode = 0o755 if name.endswith("/ptxas") else 0o644
+                archive.addfile(info, io.BytesIO(data))
+
+    destination = tmp_path / "extracted"
+    observed_modes: dict[str, int] = {}
+
+    def record_chmod(path: Path, mode: int) -> None:
+        observed_modes[path.relative_to(destination).as_posix()] = mode
+
+    monkeypatch.setattr(Path, "chmod", record_chmod)
+    result = extract_runtime_bundle(bundle, destination, report_seconds=0)
+    assert result == destination
+    for name, data in names.items():
+        assert (destination / Path(name)).read_bytes() == data
+    assert observed_modes["triton/backends/nvidia/bin/ptxas"] == 0o755
+    assert (destination / ".extract-complete").is_file()
+
+
+def test_preflight_kernel_metadata_is_cpu_only() -> None:
+    """预检 Kernel 必须关闭 GPU、TPU 和联网，只挂目标 Dataset喵。"""
+    from scripts.kaggle_teacher import preflight_kernel_metadata
+
+    metadata = preflight_kernel_metadata(
+        "caller",
+        "caller/moss-teacher-gpu-runtime-bf16",
+    )
+    assert metadata["enable_gpu"] is False
+    assert metadata["enable_tpu"] is False
+    assert metadata["enable_internet"] is False
+    assert metadata["dataset_sources"] == [
+        "caller/moss-teacher-gpu-runtime-bf16"
+    ]
+    assert metadata["id"] == "caller/moss-runtime-mount-preflight"
+
+
+def test_gpu_preflight_kernel_metadata_uses_dual_t4() -> None:
+    """GPU 门禁必须走双 T4 并只挂运行时与教师模型喵。"""
+    from scripts.kaggle_teacher import (
+        GPU_ACCELERATOR,
+        gpu_preflight_kernel_metadata,
+    )
+
+    metadata = gpu_preflight_kernel_metadata(
+        "caller",
+        "caller/moss-teacher-gpu-runtime-bf16/4",
+        "caller/qwen3-5-9b-bf16/Transformers/default/1",
+    )
+    assert metadata["enable_gpu"] is True
+    assert metadata["machine_shape"] == GPU_ACCELERATOR
+    assert metadata["dataset_sources"] == [
+        "caller/moss-teacher-gpu-runtime-bf16/4"
+    ]
+    assert metadata["model_sources"] == [
+        "caller/qwen3-5-9b-bf16/Transformers/default/1"
+    ]
+    assert metadata["id"] == "caller/moss-gpu-runtime-gate"
+
+
+def test_runtime_preflight_checks_manifest_and_ptxas(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """预检必须读取 manifest 指纹并实际执行 ptxas喵。"""
+    import io
+    from contextlib import redirect_stdout
+
+    from scripts import kaggle_teacher
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    (runtime / "manifest.json").write_text(
+        json.dumps(
+            {
+                "format": kaggle_teacher.GPU_RUNTIME_CACHE_FORMAT,
+                "probe": {
+                    "torch": "2.14.0+cu130",
+                    "torchvision": "0.29.0+cu130",
+                    "vllm": "0.34.0",
+                    "transformers": "5.21.0",
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    bundle = tmp_path / "runtime.bin"
+    bundle.write_bytes(b"MOSS-RUNTIME-TAR-1\n")
+    monkeypatch.setattr(
+        kaggle_teacher,
+        "mounted_runtime_bundle",
+        lambda *_args, **_kwargs: bundle,
+    )
+    monkeypatch.setattr(
+        kaggle_teacher,
+        "extract_runtime_bundle",
+        lambda *_args, **_kwargs: runtime,
+    )
+    ptxas_calls: list[Path] = []
+
+    def fake_validate(directory: Path) -> str:
+        """记录被检查的 runtime 目录喵。"""
+        ptxas_calls.append(directory)
+        return "ptxas 13.0"
+
+    monkeypatch.setattr(kaggle_teacher, "validate_runtime_ptxas", fake_validate)
+    buffer = io.StringIO()
+    with redirect_stdout(buffer):
+        assert kaggle_teacher.runtime_preflight(tmp_path) == 0
+    assert ptxas_calls == [runtime]
+    assert "RUNTIME_PREFLIGHT_RESULT=" in buffer.getvalue()
+
+
+def test_runtime_preflight_rejects_version_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """manifest 指纹不符时必须在 GPU 启动前失败喵。"""
+    from scripts import kaggle_teacher
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    (runtime / "manifest.json").write_text(
+        json.dumps(
+            {
+                "format": kaggle_teacher.GPU_RUNTIME_CACHE_FORMAT,
+                "probe": {"torch": "2.13.0", "vllm": "0.34.0"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    bundle = tmp_path / "runtime.bin"
+    bundle.write_bytes(b"MOSS-RUNTIME-TAR-1\n")
+    monkeypatch.setattr(
+        kaggle_teacher,
+        "mounted_runtime_bundle",
+        lambda *_args, **_kwargs: bundle,
+    )
+    monkeypatch.setattr(
+        kaggle_teacher,
+        "extract_runtime_bundle",
+        lambda *_args, **_kwargs: runtime,
+    )
+    with pytest.raises(RuntimeError, match="manifest 不匹配"):
+        kaggle_teacher.runtime_preflight(tmp_path)
+
+
+def test_gpu_cache_frontend_identity_is_transformers_bf16() -> None:
+    """GPU 分片 metadata 必须记录双 T4 Transformers BF16 执行器喵。"""
+    from scripts.kaggle_teacher import RunSpec, _frontend_identity
+
+    spec = RunSpec(
+        "owner/corpus",
+        1,
+        backend="gpu",
+        runtime_cache="caller/runtime/1",
+        model_cache="caller/model/Transformers/default/1",
+    )
+    assert _frontend_identity(spec) == ("transformers-accelerate", "5.21.0")
+
+
+def test_gpu_runtime_requires_causal_conv1d(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GPU 启动前必须确认 causal_conv1d 与 CUDA 扩展可导入喵。"""
+    import importlib
+    import importlib.metadata
+    from types import SimpleNamespace
+
+    from scripts import kaggle_teacher
+
+    package = SimpleNamespace(
+        causal_conv1d_fn=lambda: None,
+        causal_conv1d_update=lambda: None,
+    )
+    extension = SimpleNamespace(__file__="/runtime/causal_conv1d_cuda.so")
+
+    def fake_import(name: str):
+        """返回对应模块替身，验证检查顺序与接口喵。"""
+        return extension if name == "causal_conv1d_cuda" else package
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+    monkeypatch.setattr(
+        importlib.metadata,
+        "version",
+        lambda name: "1.7.0" if name == "causal_conv1d" else pytest.fail(name),
+    )
+    assert kaggle_teacher.validate_causal_conv1d_runtime()["version"] == "1.7.0"
+
+
+def test_causal_conv1d_bf16_execution_compares_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BF16 实算门禁必须比较形状、有限值和参考输出喵。"""
+    import sys
+    import types
+
+    from scripts.kaggle_teacher import (
+        _causal_conv1d_reference,
+        validate_causal_conv1d_bf16_execution,
+    )
+
+    calls: list[tuple[str, tuple[int, ...], object]] = []
+
+    def fake_conv(x, weight, bias, activation=None):
+        """返回与原生参考完全一致的 BF16 输出并记录调用参数喵。"""
+        calls.append((activation, tuple(weight.shape), x.dtype))
+        return _causal_conv1d_reference(x, weight, bias, activation)
+
+    package = types.ModuleType("causal_conv1d")
+    package.causal_conv1d_fn = fake_conv
+    monkeypatch.setitem(sys.modules, "causal_conv1d", package)
+
+    metrics = validate_causal_conv1d_bf16_execution(device="cpu")
+    assert metrics["max_absolute"] == 0.0
+    assert metrics["mean_absolute"] == 0.0
+    assert metrics["cosine"] == pytest.approx(1.0, rel=1e-5)
+    assert calls == [
+        ("silu", (64, 4), __import__("torch").bfloat16),
+    ]
+
+
+def test_causal_conv1d_bf16_execution_rejects_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """内核输出与原生参考不一致时必须让门禁失败喵。"""
+    import sys
+    import types
+
+    import torch
+
+    from scripts.kaggle_teacher import validate_causal_conv1d_bf16_execution
+
+    def fake_conv(x, weight, bias, activation=None):
+        """故意返回全零，模拟内核坏掉的输出喵。"""
+        return torch.zeros_like(x)
+
+    package = types.ModuleType("causal_conv1d")
+    package.causal_conv1d_fn = fake_conv
+    monkeypatch.setitem(sys.modules, "causal_conv1d", package)
+
+    with pytest.raises(RuntimeError, match="对拍失败"):
+        validate_causal_conv1d_bf16_execution(device="cpu")
+
+
+def test_gpu_cli_selects_backend_and_batch_controls() -> None:
+    """`--gpu` 应选择 GPU 后端，并保留可调批次参数喵。"""
+    from scripts.kaggle_teacher import build_parser
+
+    args = build_parser().parse_args(
+        [
+            "--gpu",
+            "--gpu-batch-tokens",
+            "4096",
+            "--runtime-kernel",
+            "caller/moss-teacher-cache-builder/5",
+        ]
+    )
+    assert args.gpu is True
+    assert args.backend == "tpu"
+    assert args.gpu_batch_tokens == 4096
+    assert args.runtime_kernel == "caller/moss-teacher-cache-builder/5"
+
+
+def test_bfloat16_storage_round_trips_without_float16() -> None:
+    """BF16 位存储保留 8 位指数并明确舍入到 7 位尾数喵。"""
+    import torch
+
+    from scripts.kaggle_teacher import bfloat16_bits, bfloat16_bits_to_float32
+
+    values = np.array(
+        [0.0, -0.0, 1.0, 1.00390625, 65504.0, -123.25],
+        dtype=np.float32,
+    )
+    expected = torch.from_numpy(values).to(torch.bfloat16).to(torch.float32).numpy()
+    bits = bfloat16_bits(values)
+    assert bits.dtype == np.dtype("<u2")
+    actual = bfloat16_bits_to_float32(bits)
+    assert np.array_equal(actual.view(np.uint32), expected.view(np.uint32))
+
+
+def test_cached_model_directory_validates_bf16_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """自有模型缓存必须校验 tokenizer、BF16 config 和全部分片喵。"""
+    import hashlib
+
+    from scripts import kaggle_teacher
+
+    tokenizer = b'{"tokenizer":"test"}'
+    tokenizer_hash = hashlib.sha256(tokenizer).hexdigest()
+    monkeypatch.setattr(kaggle_teacher, "TOKENIZER_SHA256", tokenizer_hash)
+    (tmp_path / "tokenizer.json").write_bytes(tokenizer)
+    (tmp_path / "config.json").write_text(
+        json.dumps({"text_config": {"dtype": "bfloat16"}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"layer.weight": "model-00001.safetensors"}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "model-00001.safetensors").write_bytes(b"weights")
+    (tmp_path / "manifest.json").write_text(
+        json.dumps(
+            {
+                "format": kaggle_teacher.GPU_MODEL_CACHE_FORMAT,
+                "revision": kaggle_teacher.MODEL_REVISION,
+                "tokenizer_sha256": tokenizer_hash,
+            }
+        ),
+        encoding="utf-8",
+    )
+    kaggle_teacher.validate_cached_model_directory(tmp_path)
+
+
+def test_tokenizer_reuses_mounted_model_without_hub(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """离线运行时必须从已挂载模型读取 tokenizer，不能调用 Hub喵。"""
+    import hashlib
+    import sys
+    import types
+
+    from scripts import kaggle_teacher
+
+    tokenizer = b'{"tokenizer":"mounted"}'
+    tokenizer_hash = hashlib.sha256(tokenizer).hexdigest()
+    model_directory = tmp_path / "model"
+    model_directory.mkdir()
+    tokenizer_path = model_directory / "tokenizer.json"
+    tokenizer_path.write_bytes(tokenizer)
+
+    def unexpected_download(*_args, **_kwargs):
+        """旧实现进入这里时，测试必须失败而不是访问网络喵。"""
+        pytest.fail("离线 tokenizer 仍然调用了 hf_hub_download")
+
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.hf_hub_download = unexpected_download
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+    monkeypatch.setenv("MOSS_TEACHER_MODEL_PATH", str(model_directory))
+    monkeypatch.setattr(kaggle_teacher, "TOKENIZER_SHA256", tokenizer_hash)
+
+    assert kaggle_teacher._ensure_tokenizer(tmp_path / "work") == tokenizer_path
+
+
 def test_mount_resolves_both_kaggle_layouts(tmp_path: Path) -> None:
     """验证旧版 slug 目录和新版 owner/slug 目录的自动挂载路径。"""
     from scripts.kaggle_teacher import mounted_dataset
@@ -158,7 +610,9 @@ def test_completed_mounted_parts_publish_index_without_opening_model(tmp_path: P
     write_shard(
         inputs / part.split("/")[1], rows, plan_shards(rows, 3)[0], spec, fingerprint,
         lambda _texts: [[1, 2, 3]],
-        lambda _ids: [Features(np.zeros((3, HIDDEN_SIZE), np.float16), np.ones(HIDDEN_SIZE))],
+        lambda _ids: [
+            Features(np.zeros((3, HIDDEN_SIZE), np.float32), np.ones(HIDDEN_SIZE))
+        ],
         16, 4,
     )
     published: list[str] = []
@@ -183,6 +637,8 @@ def test_one_model_processes_all_missing_shards_in_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """两片都缺失时，预期只初始化一次教师并在同会话发布两片和完成索引喵。"""
+    import hashlib
+
     from scripts.kaggle_teacher import (
         HIDDEN_SIZE, Features, Job, RunSpec, run_feature_job,
     )
@@ -193,8 +649,20 @@ def test_one_model_processes_all_missing_shards_in_session(
     work = tmp_path / "work"
     work.mkdir()
     write_corpus(corpus / "prompts.jsonl", [("a", "aa", 2), ("b", "bb", 2), ("c", "cc", 2)])
+    model_directory = tmp_path / "model"
+    model_directory.mkdir()
+    tokenizer_bytes = b'{"tokenizer":"mounted"}'
+    tokenizer_path = model_directory / "tokenizer.json"
+    tokenizer_path.write_bytes(tokenizer_bytes)
     shard_bytes = 512 * 1024**2 + 5 * HIDDEN_SIZE * 2
-    spec = RunSpec("someone/corpus", 4, shard_bytes=shard_bytes)
+    spec = RunSpec(
+        "someone/corpus",
+        4,
+        shard_bytes=shard_bytes,
+        backend="gpu",
+        runtime_cache="account/runtime/1",
+        model_cache="account/model/Transformers/default/1",
+    )
     calls: list[int] = []
     published: list[str] = []
 
@@ -208,8 +676,9 @@ def test_one_model_processes_all_missing_shards_in_session(
         """固定返回两 token，避免测试加载真实分词器喵。"""
 
         @classmethod
-        def from_file(cls, _path: str):
+        def from_file(cls, path: str):
             """模拟 tokenizers 的加载入口喵。"""
+            assert Path(path) == tokenizer_path
             return cls()
 
         def encode_batch(self, texts: list[str], add_special_tokens: bool):
@@ -217,7 +686,11 @@ def test_one_model_processes_all_missing_shards_in_session(
             assert add_special_tokens is False
             return [FakeEncoding(text) for text in texts]
 
-    monkeypatch.setattr("scripts.kaggle_teacher._ensure_tokenizer", lambda _work: tmp_path)
+    monkeypatch.setenv("MOSS_TEACHER_MODEL_PATH", str(model_directory))
+    monkeypatch.setattr(
+        "scripts.kaggle_teacher.TOKENIZER_SHA256",
+        hashlib.sha256(tokenizer_bytes).hexdigest(),
+    )
     monkeypatch.setattr("tokenizers.Tokenizer.from_file", FakeTokenizer.from_file)
 
     def factory(max_length: int):
@@ -230,7 +703,7 @@ def test_one_model_processes_all_missing_shards_in_session(
                 Features(
                     np.arange(len(seq) * HIDDEN_SIZE, dtype=np.float32).reshape(
                         len(seq), HIDDEN_SIZE
-                    ).astype(np.float16),
+                    ).astype(np.float32),
                     np.ones(HIDDEN_SIZE, dtype=np.float32),
                 )
                 for seq in ids
@@ -249,6 +722,29 @@ def test_one_model_processes_all_missing_shards_in_session(
         f"account/{spec.slug}-p0002",
         f"account/{spec.slug}-done",
     ]
+
+
+def test_next_shard_requires_time_for_the_whole_previous_shard() -> None:
+    """剩余时间不足上一整片耗时时，预期不启动下一片喵。"""
+    from scripts.kaggle_teacher import can_start_next_shard
+
+    assert can_start_next_shard(
+        now=1_000.0,
+        deadline=5_000.0,
+        previous_shard_seconds=3_000.0,
+    )
+    assert not can_start_next_shard(
+        now=1_000.0,
+        deadline=4_000.0,
+        previous_shard_seconds=3_000.0,
+    )
+
+
+def test_default_session_budget_matches_kaggle_gpu_limit() -> None:
+    """默认单会话预算应使用 Kaggle GPU 的 12 小时上限喵。"""
+    from scripts.kaggle_teacher import build_parser
+
+    assert build_parser().parse_args([]).session_hours == 12.0
 
 
 def test_prompt_identity_rejects_swapped_tpu_outputs() -> None:
@@ -277,7 +773,7 @@ def test_model_preflight_validates_shape_and_finite_values() -> None:
     )
 
     good = Features(
-        np.ones((3, HIDDEN_SIZE), dtype=np.float16),
+        np.ones((3, HIDDEN_SIZE), dtype=np.float32),
         np.ones(HIDDEN_SIZE, dtype=np.float32),
     )
     validate_preflight_features([good], 3)
@@ -287,7 +783,7 @@ def test_model_preflight_validates_shape_and_finite_values() -> None:
         sent.append(ids)
         return [
             Features(
-                np.ones((len(seq), HIDDEN_SIZE), dtype=np.float16),
+                np.ones((len(seq), HIDDEN_SIZE), dtype=np.float32),
                 np.ones(HIDDEN_SIZE, dtype=np.float32),
             )
             for seq in ids
@@ -297,13 +793,138 @@ def test_model_preflight_validates_shape_and_finite_values() -> None:
     assert sent == [[list(range(16))]]
 
     bad = Features(
-        np.full((3, HIDDEN_SIZE), np.nan, dtype=np.float16),
+        np.full((3, HIDDEN_SIZE), np.nan, dtype=np.float32),
         np.ones(HIDDEN_SIZE, dtype=np.float32),
     )
     with pytest.raises(RuntimeError, match="NaN"):
         validate_preflight_features([bad], 3)
     with pytest.raises(RuntimeError, match="hidden"):
         validate_preflight_features([good], 4)
+
+
+def test_materialize_runtime_copies_mounted_tree(tmp_path: Path) -> None:
+    """只读 Dataset runtime 必须先复制到本地盘再导入喵。"""
+    from scripts.kaggle_teacher import materialize_runtime
+
+    source = tmp_path / "mounted"
+    (source / "torch" / "lib").mkdir(parents=True)
+    (source / "manifest.json").write_text("{}\n", encoding="utf-8")
+    binary = source / "torch" / "lib" / "libtorch.so"
+    binary.write_bytes(b"runtime-bytes")
+    destination = tmp_path / "local"
+    result = materialize_runtime(source, destination)
+    assert result == destination
+    assert (destination / "manifest.json").read_text(encoding="utf-8") == "{}\n"
+    assert (
+        destination / "torch" / "lib" / "libtorch.so"
+    ).read_bytes() == b"runtime-bytes"
+    assert (destination / ".copy-complete").is_file()
+
+
+def test_extract_runtime_archive_reports_and_preserves_tree(tmp_path: Path) -> None:
+    """单文件 runtime 解压后应恢复 RECORD 中的原始包路径喵。"""
+    import zipfile
+
+    from scripts.kaggle_teacher import extract_runtime_archive
+
+    archive = tmp_path / "runtime.zip"
+    original = "setuptools/_vendor/jaraco/text/Lorem ipsum.txt"
+    sanitized = "setuptools/_vendor/jaraco/text/Lorem_ipsum.txt"
+    ptxas = zipfile.ZipInfo("triton/backends/nvidia/bin/ptxas")
+    ptxas.create_system = 3
+    ptxas.external_attr = 0o100755 << 16
+    with zipfile.ZipFile(archive, "w") as payload:
+        payload.writestr("manifest.json", "{}\n")
+        payload.writestr(
+            "setuptools-0.0.dist-info/RECORD",
+            f"{original},,\n",
+        )
+        payload.writestr(sanitized, "lorem\n")
+        payload.writestr("torch/lib/libtorch.so", b"runtime")
+        payload.writestr(ptxas, b"ptxas\n")
+    destination = tmp_path / "extracted"
+    result = extract_runtime_archive(archive, destination, report_seconds=0)
+    assert result == destination
+    assert (destination / "manifest.json").read_text(encoding="utf-8") == "{}\n"
+    assert (
+        destination / "torch" / "lib" / "libtorch.so"
+    ).read_bytes() == b"runtime"
+    assert (destination / Path(original)).read_text(encoding="utf-8") == "lorem\n"
+    assert not (destination / Path(sanitized)).exists()
+    assert (destination / ".extract-complete").is_file()
+
+
+def test_extract_runtime_archive_restores_unix_executable_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """归档里的 Unix 执行位必须在解压时恢复，包含 ptxas 喵。"""
+    import zipfile
+
+    from scripts.kaggle_teacher import extract_runtime_archive
+
+    archive = tmp_path / "runtime.zip"
+    executable = "triton/backends/nvidia/bin/ptxas"
+    info = zipfile.ZipInfo(executable)
+    info.create_system = 3
+    info.external_attr = 0o100755 << 16
+    with zipfile.ZipFile(archive, "w") as payload:
+        payload.writestr("manifest.json", "{}\n")
+        payload.writestr(info, b"ptxas\n")
+
+    destination = tmp_path / "extracted"
+    observed_modes: dict[str, int] = {}
+
+    def record_chmod(path: Path, mode: int) -> None:
+        observed_modes[path.relative_to(destination).as_posix()] = mode
+
+    monkeypatch.setattr(Path, "chmod", record_chmod)
+    extract_runtime_archive(archive, destination, report_seconds=0)
+
+    assert observed_modes[executable] == 0o755
+
+
+def test_validate_runtime_executable_metadata_rejects_ptxas_without_execute() -> None:
+    """旧归档若未保存 ptxas 执行位，应在模型加载前直接拒绝喵。"""
+    import zipfile
+
+    from scripts.kaggle_teacher import validate_runtime_executable_metadata
+
+    ptxas = zipfile.ZipInfo("triton/backends/nvidia/bin/ptxas")
+    ptxas.create_system = 3
+    ptxas.external_attr = 0o100644 << 16
+    with pytest.raises(RuntimeError, match="缺少 Unix 执行位"):
+        validate_runtime_executable_metadata([ptxas])
+
+
+def test_validate_runtime_ptxas_requires_successful_version_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GPU runtime 重启前必须实际执行 ptxas --version 喵。"""
+    import subprocess
+
+    from scripts.kaggle_teacher import validate_runtime_ptxas
+
+    ptxas = tmp_path / "triton/backends/nvidia/bin/ptxas"
+    ptxas.parent.mkdir(parents=True)
+    ptxas.write_bytes(b"binary")
+    observed: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+        observed.append(command)
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout="Cuda compilation tools, release 13.0\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    version = validate_runtime_ptxas(tmp_path)
+
+    assert observed == [[str(ptxas), "--version"]]
+    assert version == "Cuda compilation tools, release 13.0"
 
 
 def test_batch_parity_rejects_reordered_vectors() -> None:
@@ -362,7 +983,9 @@ def test_done_marker_requires_every_referenced_part_to_validate(tmp_path: Path) 
     write_shard(
         inputs / part.split("/")[1], rows, shard, spec, fingerprint,
         lambda _texts: [[1, 2]],
-        lambda _ids: [Features(np.ones((2, HIDDEN_SIZE), np.float16), np.ones(HIDDEN_SIZE))],
+        lambda _ids: [
+            Features(np.ones((2, HIDDEN_SIZE), np.float32), np.ones(HIDDEN_SIZE))
+        ],
         2, 8,
     )
     done = inputs / f"{spec.slug}-done"
@@ -377,6 +1000,12 @@ def test_done_marker_requires_every_referenced_part_to_validate(tmp_path: Path) 
                 "corpus_fingerprint": fingerprint,
                 "n_prompts": 1,
                 "n_tokens": 2,
+                    "hidden_size": HIDDEN_SIZE,
+                    "dtype": "bfloat16",
+                    "dtype_storage": "uint16_little_endian_bfloat16",
+                    "backend": "tpu",
+                    "sink_excluded_from_fit": True,
+                    "feature_order": "corpus_row_order_then_token_order",
                 "parts": [
                     {
                         "dataset": part,
@@ -416,6 +1045,84 @@ def test_runtime_done_probe_runs_before_model_runtime() -> None:
     from scripts.kaggle_teacher import verify_completed_cache
 
     assert callable(verify_completed_cache)
+
+
+def test_embedded_runtime_config_bypasses_local_launcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kaggle 暂存脚本没有 CLI 参数，嵌入配置必须直接进入运行时喵。"""
+    from scripts import kaggle_teacher
+
+    monkeypatch.setattr(
+        kaggle_teacher,
+        "RUNTIME_CONFIG_JSON",
+        '{"backend":"gpu"}',
+    )
+    monkeypatch.setattr(kaggle_teacher, "runtime_main", lambda: 17)
+    monkeypatch.setattr(
+        kaggle_teacher,
+        "launch",
+        lambda _args: pytest.fail("嵌入运行配置不应进入本地推送器喵"),
+    )
+    assert kaggle_teacher.main([]) == 17
+
+
+def test_publish_dataset_uses_existing_kaggle_api_flow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """已有 Dataset 必须走缓存构建器验证过的版本上传 API喵。"""
+    from scripts.kaggle_teacher import _publish_dataset
+
+    (tmp_path / "teacher.raw").write_bytes(b"teacher")
+
+    class FakeApi:
+        """记录版本上传参数并返回 Kaggle 风格成功响应喵。"""
+
+        def __init__(self) -> None:
+            """初始化调用记录喵。"""
+            self.created: tuple[str, dict] | None = None
+
+        def authenticate(self) -> None:
+            """跳过真实认证喵。"""
+
+        def dataset_status(self, handle: str) -> str:
+            """模拟目标 Dataset 已经存在喵。"""
+            assert handle == "account/teacher-part"
+            return "ready"
+
+        def dataset_create_version(self, directory: str, **kwargs):
+            """记录真实版本上传所需的参数喵。"""
+            self.created = (directory, kwargs)
+            return type(
+                "Response",
+                (),
+                {
+                    "error": "",
+                    "ref": "account/teacher-part/2",
+                    "status": "DatasetVersionCreated",
+                },
+            )()
+
+    fake = FakeApi()
+    import importlib
+
+    kaggle_api_module = importlib.import_module("kaggle.api.kaggle_api_extended")
+    monkeypatch.setattr(kaggle_api_module, "KaggleApi", lambda: fake)
+    _publish_dataset("account/teacher-part", tmp_path)
+    assert fake.created == (
+        str(tmp_path),
+        {
+            "version_notes": f"potatoforge_moss_teacher_cache_v2: {tmp_path.name}",
+            "quiet": False,
+            "convert_to_csv": False,
+            "dir_mode": "skip",
+        },
+    )
+    metadata = json.loads(
+        (tmp_path / "dataset-metadata.json").read_text(encoding="utf-8")
+    )
+    assert metadata["id"] == "account/teacher-part"
 
 
 def test_complete_registry_rejects_missing_contiguous_part() -> None:
