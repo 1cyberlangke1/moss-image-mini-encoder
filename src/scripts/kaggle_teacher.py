@@ -85,6 +85,8 @@ class RunSpec:
     runtime_cache: str | None = None
     model_cache: str | None = None
     runtime_kernel: str | None = None
+    shard_stride: int = 1
+    shard_offset: int = 0
 
     def __post_init__(self) -> None:
         """拒绝未知后端与无效 GPU 批次配置喵。"""
@@ -92,6 +94,14 @@ class RunSpec:
             raise ValueError(f"未知教师后端 {self.backend}喵")
         if self.gpu_batch_tokens <= 0:
             raise ValueError("GPU batch_tokens 必须大于 0喵")
+        if self.shard_stride <= 0:
+            raise ValueError("分片跨度必须大于 0喵")
+        if not 0 <= self.shard_offset < self.shard_stride:
+            raise ValueError("分片偏移必须落在跨度内喵")
+
+    def owns_shard(self, index: int) -> bool:
+        """判断某个全局分片是否由本会话负责喵。"""
+        return index % self.shard_stride == self.shard_offset
 
     @property
     def corpus_ref(self) -> str:
@@ -664,9 +674,21 @@ def write_shard(
                         raise RuntimeError(
                             f"{row.prompt_id} sink 形状 {sink.shape}，预期 {(HIDDEN_SIZE,)}喵"
                         )
-                    if not np.isfinite(hidden).all() or not np.isfinite(sink).all():
+                    if hidden.dtype == np.uint16:
+                        bits = hidden
+                        invalid = bool(
+                            np.any(
+                                (bits & np.uint16(0x7F80)) == np.uint16(0x7F80)
+                            )
+                        )
+                    else:
+                        if not np.isfinite(hidden).all():
+                            raise RuntimeError(f"{row.prompt_id} 特征含 NaN 或 Inf喵")
+                        bits = bfloat16_bits(hidden)
+                        invalid = False
+                    if invalid or not np.isfinite(sink).all():
                         raise RuntimeError(f"{row.prompt_id} 特征含 NaN 或 Inf喵")
-                    hidden_parts.append(bfloat16_bits(hidden))
+                    hidden_parts.append(bits)
                     sink_sum += np.asarray(sink, dtype=np.float64)
                 block = np.concatenate(hidden_parts, axis=0)
                 if block.shape[0] != expected_tokens:
@@ -1047,8 +1069,14 @@ def run_feature_job(
         return True
     completed = set(job.completed_parts)
     sink_sum = np.zeros(HIDDEN_SIZE, dtype=np.float64)
+    owned = [shard for shard in shards if job.spec.owns_shard(shard.index)]
+    print(
+        f"[teacher] 本会话负责 {len(owned)}/{len(shards)} 个分片，"
+        f"跨度={job.spec.shard_stride} 偏移={job.spec.shard_offset}喵",
+        flush=True,
+    )
     missing: list[Shard] = []
-    for shard in shards:
+    for shard in owned:
         handle = _part_handle(job, shard)
         if handle in completed:
             directory = mounted_dataset(input_root, handle)
@@ -1057,6 +1085,12 @@ def run_feature_job(
         else:
             missing.append(shard)
     if not missing:
+        if job.spec.shard_stride != 1:
+            print(
+                "[teacher] 本会话负责的分片都已完成，按分段模式不发布完成索引喵",
+                flush=True,
+            )
+            return False
         _publish_index(
             work_root, job, rows, fingerprint, shards, sink_sum, publish
         )
@@ -1240,6 +1274,7 @@ def validate_cached_model_directory(directory: Path) -> None:
 def create_transformers_gpu_encoder(
     max_length: int,
     model_directory: Path,
+    batch_tokens: int = DEFAULT_GPU_BATCH_TOKENS,
 ) -> Callable[[list[list[int]]], list[Features]]:
     """创建双 T4 BF16 Transformers 教师喵。
 
@@ -1365,7 +1400,7 @@ def create_transformers_gpu_encoder(
                 candidate = ordered[position + len(group)]
                 candidate_width = max(width, len(token_batches[candidate]))
                 candidate_used = candidate_width * (len(group) + 1)
-                if group and candidate_used > DEFAULT_GPU_BATCH_TOKENS:
+                if group and candidate_used > batch_tokens:
                     break
                 group.append(candidate)
                 width = candidate_width
@@ -1408,7 +1443,7 @@ def create_transformers_gpu_encoder(
             for local_index, batch_index in enumerate(group):
                 length = len(token_batches[batch_index])
                 matrices[batch_index] = (
-                    states[local_index, :length].float().numpy()
+                    states[local_index, :length].view(torch.uint16).numpy()
                 )
             position += len(group)
             effective_tokens = sum(len(token_batches[index]) for index in group)
@@ -1438,8 +1473,8 @@ def create_transformers_gpu_encoder(
         if not order_verified and len(token_batches) > 1:
             single = forward_indices(token_batches, [0])
             metrics = validate_batch_parity(
-                [matrices[0]],
-                single,
+                [bfloat16_bits_to_float32(matrices[0])],
+                [bfloat16_bits_to_float32(single[0])],
                 threshold=0.995,
             )
             print(
@@ -1450,7 +1485,10 @@ def create_transformers_gpu_encoder(
             )
             order_verified = True
         features = [
-            Features(hidden=hidden, sink=hidden[0].copy())
+            Features(
+                hidden=hidden,
+                sink=bfloat16_bits_to_float32(hidden[0].copy()),
+            )
             for hidden in matrices
         ]
         batch_tokens = sum(len(token_ids) for token_ids in token_batches)
@@ -2488,6 +2526,206 @@ def runtime_preflight(input_root: Path | None = None) -> int:
     return 0
 
 
+def _cpu_bench(model_path: Path) -> int:
+    """在 CPU 上量 9B 文本主干的单会话吞吐喵。
+
+    输入: 挂载好的教师模型目录喵。
+    输出: 进程退出码；结果以 ``CPU_BENCH_RESULT=`` 单行 JSON 打印喵。
+    预期: 载入 BF16 9B（约 15.87 GB）后跑两次 256 token 前向，报每秒 token 数喵。
+    """
+    import time
+
+    import torch
+    from transformers import Qwen3_5TextModel
+
+    threads = os.cpu_count() or 4
+    torch.set_num_threads(threads)
+    print(f"[teacher] CPU 线程数={threads}喵", flush=True)
+    model = Qwen3_5TextModel.from_pretrained(
+        str(model_path),
+        dtype=torch.bfloat16,
+        low_cpu_mem_usage=True,
+        local_files_only=True,
+        attn_implementation="sdpa",
+    )
+    model.eval()
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+
+    import transformers.models.qwen3_5.modeling_qwen3_5 as modeling
+
+    for kernel_name in (
+        "causal_conv1d_fn",
+        "causal_conv1d_update",
+        "torch_chunk_gated_delta_rule",
+        "torch_recurrent_gated_delta_rule",
+    ):
+        decorated = getattr(modeling, kernel_name, None)
+        reference = getattr(decorated, "__wrapped__", None)
+        if reference is not None:
+            setattr(modeling, kernel_name, reference)
+
+    generator = torch.Generator().manual_seed(20261205)
+    ids = torch.randint(0, VOCAB_SIZE, (1, 256), generator=generator)
+    mask = torch.ones_like(ids)
+    with torch.inference_mode():
+        model(input_ids=ids, attention_mask=mask, use_cache=False)
+    started = time.monotonic()
+    with torch.inference_mode():
+        model(input_ids=ids, attention_mask=mask, use_cache=False)
+    seconds = max(time.monotonic() - started, 1e-6)
+    result = {
+        "tokens": int(ids.numel()),
+        "seconds": seconds,
+        "tokens_per_second": ids.numel() / seconds,
+        "threads": threads,
+    }
+    print(
+        "CPU_BENCH_RESULT=" + json.dumps(result, ensure_ascii=False),
+        flush=True,
+    )
+    return 0
+
+
+def cpu_bench_kernel_metadata(account: str, runtime_cache: str, model_cache: str) -> dict:
+    """返回纯 CPU 基准 Kernel 的元数据喵。"""
+    return {
+        "id": f"{account}/moss-cpu-bench",
+        "title": "MOSS cpu bench",
+        "code_file": "kaggle_teacher.py",
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": True,
+        "enable_gpu": False,
+        "enable_internet": False,
+        "dataset_sources": [runtime_cache],
+        "competition_sources": [],
+        "kernel_sources": [],
+        "model_sources": [model_cache],
+    }
+
+
+BATCH_GATE_ROWS = 16
+BATCH_GATE_SHORT = 512
+BATCH_GATE_LONG = 768
+BATCH_GATE_REPEATS = 2
+
+
+def batch_gate_kernel_metadata(account: str, runtime_cache: str, model_cache: str) -> dict:
+    """返回批大小门禁 Kernel 的元数据喵。"""
+    return {
+        "id": f"{account}/moss-batch-gate",
+        "title": "MOSS batch gate",
+        "code_file": "kaggle_teacher.py",
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": True,
+        "enable_gpu": True,
+        "enable_internet": False,
+        "machine_shape": GPU_ACCELERATOR,
+        "dataset_sources": [runtime_cache],
+        "competition_sources": [],
+        "kernel_sources": [],
+        "model_sources": [model_cache],
+    }
+
+
+def _batch_gate(model_path: Path) -> int:
+    """在双 T4 上比较 8,192 与 12,288 两种批形状的吞吐与一致性喵。
+
+    输入: 挂载好的教师模型目录喵。
+    输出: 进程退出码；结果以 ``BATCH_GATE_RESULT=`` 单行 JSON 打印喵。
+    预期: 同一批 token 右补零到较长形状，短形状输出应与长形状前段一致喵。
+    """
+    import time
+
+    import torch
+    from transformers import Qwen3_5TextModel
+
+    max_memory = {}
+    for index in range(GPU_TP_SIZE):
+        free_bytes, _ = torch.cuda.mem_get_info(index)
+        max_memory[index] = int(free_bytes * 0.90)
+    model = Qwen3_5TextModel.from_pretrained(
+        str(model_path),
+        dtype=torch.bfloat16,
+        device_map="auto",
+        max_memory=max_memory,
+        low_cpu_mem_usage=True,
+        local_files_only=True,
+        attn_implementation="sdpa",
+    )
+    model.eval()
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+    pad_id = getattr(model.config, "pad_token_id", None) or 0
+    device = next(model.parameters()).device
+
+    generator = torch.Generator().manual_seed(20261205)
+    short_ids = torch.randint(0, VOCAB_SIZE, (BATCH_GATE_ROWS, BATCH_GATE_SHORT), generator=generator)
+    pad_ids = torch.full(
+        (BATCH_GATE_ROWS, BATCH_GATE_LONG - BATCH_GATE_SHORT), pad_id, dtype=torch.long
+    )
+    long_ids = torch.cat([short_ids, pad_ids], dim=1).to(device)
+    short_ids = short_ids.to(device)
+    short_mask = torch.ones(BATCH_GATE_ROWS, BATCH_GATE_SHORT, dtype=torch.long, device=device)
+    long_mask = torch.cat(
+        [
+            short_mask,
+            torch.zeros(
+                BATCH_GATE_ROWS,
+                BATCH_GATE_LONG - BATCH_GATE_SHORT,
+                dtype=torch.long,
+                device=device,
+            ),
+        ],
+        dim=1,
+    )
+
+    def run(ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """执行一次前向并返回最后层隐状态。"""
+        with torch.inference_mode():
+            return model(
+                input_ids=ids,
+                attention_mask=mask,
+                use_cache=False,
+                return_dict=True,
+            ).last_hidden_state
+
+    reference = run(short_ids, short_mask)
+    long_out = run(long_ids, long_mask)[:, :BATCH_GATE_SHORT]
+    cosine = float(
+        torch.nn.functional.cosine_similarity(
+            reference.flatten().float(), long_out.flatten().float(), dim=0
+        )
+    )
+    max_abs = float((reference.float() - long_out.float()).abs().max())
+
+    timings = {}
+    for name, ids, mask, tokens in (
+        ("short", short_ids, short_mask, BATCH_GATE_ROWS * BATCH_GATE_SHORT),
+        ("long", long_ids, long_mask, BATCH_GATE_ROWS * BATCH_GATE_LONG),
+    ):
+        torch.cuda.synchronize()
+        started = time.monotonic()
+        for _ in range(BATCH_GATE_REPEATS):
+            run(ids, mask)
+        torch.cuda.synchronize()
+        elapsed = max(time.monotonic() - started, 1e-6)
+        timings[name] = tokens * BATCH_GATE_REPEATS / elapsed
+
+    result = {
+        "short_tokens_per_second": timings["short"],
+        "long_tokens_per_second": timings["long"],
+        "speedup": timings["long"] / max(timings["short"], 1e-6),
+        "cosine": cosine,
+        "max_absolute": max_abs,
+        "peak_allocated_gib": torch.cuda.max_memory_allocated(0) / 1024**3,
+    }
+    print("BATCH_GATE_RESULT=" + json.dumps(result, ensure_ascii=False), flush=True)
+    return 0
+
+
 def runtime_main() -> int:
     """解析启动器写入的运行配置并恢复教师缓存任务喵。"""
     config = json.loads(RUNTIME_CONFIG_JSON)
@@ -2495,6 +2733,27 @@ def runtime_main() -> int:
         raise RuntimeError("运行配置为空，请用本地启动器推送脚本喵")
     if config.get("runtime_preflight"):
         return runtime_preflight()
+    if config.get("batch_gate"):
+        gate_root = Path("/kaggle/input")
+        if os.environ.get("MOSS_TEACHER_GPU_RUNTIME") != "1":
+            gate_model = mounted_teacher_model(gate_root)
+            gate_runtime = mounted_runtime_bundle(gate_root)
+            _gpu_runtime_mount_and_restart(gate_runtime, gate_model)
+            raise AssertionError("os.execve 没有替换进程喵")
+        gate_model_path = Path(os.environ["MOSS_TEACHER_MODEL_PATH"])
+        print("[teacher] GPU runtime import 开始喵", flush=True)
+        _gpu_runtime_fingerprint()
+        print("[teacher] GPU runtime import 完成喵", flush=True)
+        return _batch_gate(gate_model_path)
+    if config.get("cpu_bench"):
+        bench_root = Path("/kaggle/input")
+        if os.environ.get("MOSS_TEACHER_GPU_RUNTIME") != "1":
+            bench_model = mounted_teacher_model(bench_root)
+            bench_runtime = mounted_runtime_bundle(bench_root)
+            _gpu_runtime_mount_and_restart(bench_runtime, bench_model)
+            raise AssertionError("os.execve 没有替换进程喵")
+        bench_model_path = Path(os.environ["MOSS_TEACHER_MODEL_PATH"])
+        return _cpu_bench(bench_model_path)
     print(
         f"[teacher] 读取运行配置：backend={config.get('backend', 'tpu')}，"
         f"corpus={config.get('corpus')}，"
@@ -2514,6 +2773,8 @@ def runtime_main() -> int:
         runtime_cache=config.get("runtime_cache"),
         model_cache=config.get("model_cache"),
         runtime_kernel=config.get("runtime_kernel"),
+        shard_stride=int(config.get("shard_stride", 1)),
+        shard_offset=int(config.get("shard_offset", 0)),
     )
     job = Job(spec, str(config["account"]), tuple(config.get("completed_parts", [])))
     input_root = Path("/kaggle/input")
@@ -2556,6 +2817,7 @@ def runtime_main() -> int:
             return create_transformers_gpu_encoder(
                 max_length,
                 model_path,
+                batch_tokens=spec.gpu_batch_tokens,
             )
     else:
         if os.environ.get("MOSS_TEACHER_RUNTIME_VENV") != "1":
@@ -2864,6 +3126,71 @@ def launch(args: argparse.Namespace) -> int:
             flush=True,
         )
         return 0
+    if args.batch_gate:
+        runtime_cache = require_owned_dataset(
+            api,
+            account,
+            GPU_RUNTIME_CACHE_PREFIX,
+            "GPU 运行时缓存",
+        )
+        model_cache = require_owned_model(api, account)
+        metadata = batch_gate_kernel_metadata(account, runtime_cache, model_cache)
+        runtime_config = {
+            "account": account,
+            "batch_gate": True,
+            "runtime_cache": runtime_cache,
+            "model_cache": model_cache,
+        }
+        with tempfile.TemporaryDirectory(prefix="moss-batch-gate-") as temporary:
+            stage = Path(temporary)
+            stage_kernel(stage, Path(__file__).resolve(), metadata, runtime_config)
+            if args.dry_run:
+                print(json.dumps(metadata, ensure_ascii=False, indent=2))
+                return 0
+            response = api.kernels_push(
+                str(stage),
+                timeout=str(3600),
+                acc=GPU_ACCELERATOR,
+                no_run=False,
+            )
+        print(
+            f"已推送 {account}/moss-batch-gate "
+            f"v{response.version_number}：{response.url}喵",
+            flush=True,
+        )
+        return 0
+    if args.cpu_bench:
+        runtime_cache = require_owned_dataset(
+            api,
+            account,
+            GPU_RUNTIME_CACHE_PREFIX,
+            "GPU 运行时缓存",
+        )
+        model_cache = require_owned_model(api, account)
+        metadata = cpu_bench_kernel_metadata(account, runtime_cache, model_cache)
+        runtime_config = {
+            "account": account,
+            "cpu_bench": True,
+            "runtime_cache": runtime_cache,
+            "model_cache": model_cache,
+        }
+        with tempfile.TemporaryDirectory(prefix="moss-cpu-bench-") as temporary:
+            stage = Path(temporary)
+            stage_kernel(stage, Path(__file__).resolve(), metadata, runtime_config)
+            if args.dry_run:
+                print(json.dumps(metadata, ensure_ascii=False, indent=2))
+                return 0
+            response = api.kernels_push(
+                str(stage),
+                timeout=str(3600),
+                no_run=False,
+            )
+        print(
+            f"已推送 {account}/moss-cpu-bench "
+            f"v{response.version_number}：{response.url}喵",
+            flush=True,
+        )
+        return 0
     if args.gpu_preflight:
         runtime_cache = require_owned_dataset(
             api,
@@ -2932,6 +3259,8 @@ def launch(args: argparse.Namespace) -> int:
         backend=backend,
         gpu_batch_tokens=args.gpu_batch_tokens,
         runtime_kernel=args.runtime_kernel,
+        shard_stride=args.shard_stride,
+        shard_offset=args.shard_offset,
     )
     owned = discover_owned_datasets(api, account, spec.slug)
     done = next((ref for ref in owned if ref == f"{account}/{spec.slug}-done"), None)
@@ -2974,6 +3303,8 @@ def launch(args: argparse.Namespace) -> int:
             runtime_cache=runtime_cache,
             model_cache=model_cache,
             runtime_kernel=args.runtime_kernel,
+            shard_stride=spec.shard_stride,
+            shard_offset=spec.shard_offset,
         )
     metadata = kernel_metadata(account, spec, parts, done)
     runtime_config = {
@@ -2988,6 +3319,8 @@ def launch(args: argparse.Namespace) -> int:
         "runtime_cache": spec.runtime_cache,
         "model_cache": spec.model_cache,
         "runtime_kernel": spec.runtime_kernel,
+        "shard_stride": spec.shard_stride,
+        "shard_offset": spec.shard_offset,
     }
     timeout = min(int(args.session_hours * 3600), 9 * 3600)
     with tempfile.TemporaryDirectory(prefix="moss-teacher-kernel-") as temporary:
@@ -3037,6 +3370,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_GPU_BATCH_TOKENS,
         help="GPU 单次前向的全局 token 预算喵",
     )
+    parser.add_argument(
+        "--shard-stride",
+        type=int,
+        default=1,
+        help="本会话负责的分片跨度，多个会话按跨度切分片喵",
+    )
+    parser.add_argument(
+        "--shard-offset",
+        type=int,
+        default=0,
+        help="本会话在跨度内的偏移喵",
+    )
     parser.add_argument("--runtime-kernel",
         help=(
             "缓存构建器输出的单文件 runtime Kernel，"
@@ -3058,6 +3403,16 @@ def build_parser() -> argparse.ArgumentParser:
             "双 T4 上只跑运行时指纹、双卡与 causal_conv1d BF16 对拍，"
             "加载 9B 权重前退出喵"
         ),
+    )
+    parser.add_argument(
+        "--cpu-bench",
+        action="store_true",
+        help="纯 CPU 会话上量 9B 文本主干的单会话 token/s喵",
+    )
+    parser.add_argument(
+        "--batch-gate",
+        action="store_true",
+        help="双 T4 上比较 8,192 与 12,288 批形状的吞吐与一致性喵",
     )
     parser.add_argument("--dry-run", action="store_true", help="只显示生成元数据，不推送")
     return parser
