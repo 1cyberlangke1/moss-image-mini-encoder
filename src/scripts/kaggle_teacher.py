@@ -65,6 +65,7 @@ GPU_RUNTIME_BUNDLE_MAGIC = b"MOSS-RUNTIME-TAR-1\n"
 
 # 启动器只替换这一行，源文件始终保持零账号、零路径硬编码喵。
 RUNTIME_CONFIG_JSON = "{}"
+EMBEDDED_OVERLAP = ""
 
 
 @dataclass(frozen=True)
@@ -1281,11 +1282,13 @@ def create_transformers_gpu_encoder(
     输入:
         max_length: 当前分片最长 token 数喵。
         model_directory: 自有 Kaggle Dataset 中挂载的固定 revision 模型喵。
+        batch_tokens: 单个微批允许的最多矩形 token 槽位喵。
     输出:
         接收 token ID 行、按原序返回逐 token hidden 的冻结回调喵。
     预期:
-        Qwen3_5TextModel 以 bfloat16 加载，按层分布到两张 T4；不使用 FP16，
-        也不经过 vLLM 的 compute-capability 检查喵。
+        Qwen3_5TextModel 先以 bfloat16 载入 CPU，再按参数规模手动切成两段分别搬到
+        两张 T4；前向按微批交替下发，段 1 在算第 i 批时段 0 已在算第 i+1 批喵。
+        不使用 FP16，也不经过 vLLM 的 compute-capability 检查喵。
     """
     import torch
 
@@ -1306,10 +1309,9 @@ def create_transformers_gpu_encoder(
             f"实际只有 {device_count} 张喵"
         )
     validate_cached_model_directory(model_directory)
-    max_memory = {}
+    free_bytes = {}
     for index in range(GPU_TP_SIZE):
-        free_bytes, _ = torch.cuda.mem_get_info(index)
-        max_memory[index] = int(free_bytes * 0.90)
+        free_bytes[index], _ = torch.cuda.mem_get_info(index)
         probe = torch.ones(
             (8, 8),
             device=f"cuda:{index}",
@@ -1319,19 +1321,17 @@ def create_transformers_gpu_encoder(
         torch.cuda.synchronize(index)
     print(
         f"[teacher] 双 T4 BF16 单卡运算预检通过，"
-        f"显存预算={max_memory}喵",
+        f"空闲显存={free_bytes}喵",
         flush=True,
     )
     print(
         f"[teacher] 加载 Transformers 文本主干：{model_directory}，"
-        f"device_map=auto，dtype=bfloat16喵",
+        f"dtype=bfloat16，先落 CPU 再按层手动切分喵",
         flush=True,
     )
     model = Qwen3_5TextModel.from_pretrained(
         str(model_directory),
         dtype=torch.bfloat16,
-        device_map="auto",
-        max_memory=max_memory,
         low_cpu_mem_usage=True,
         local_files_only=True,
         trust_remote_code=False,
@@ -1342,6 +1342,17 @@ def create_transformers_gpu_encoder(
         parameter.requires_grad_(False)
     if model.dtype != torch.bfloat16:
         raise RuntimeError(f"模型 dtype={model.dtype}，预期 bfloat16喵")
+    build_stages, run_pipeline, _run_synchronized, stage_boundary = _overlap_helpers()
+    costs = [
+        sum(parameter.numel() for parameter in layer.parameters())
+        for layer in model.layers
+    ]
+    costs[0] += sum(
+        parameter.numel() for parameter in model.embed_tokens.parameters()
+    )
+    split = stage_boundary(costs)
+    print(f"[teacher] 手动两段切分：split={split}喵", flush=True)
+    stage0, stage1 = build_stages(model, split, "cuda:0", "cuda:1")
     device_types = {parameter.device.type for parameter in model.parameters()}
     if device_types != {"cuda"}:
         raise RuntimeError(
@@ -1388,9 +1399,17 @@ def create_transformers_gpu_encoder(
     session_started = time.monotonic()
 
     def forward_indices(token_batches: list[list[int]], indices: list[int]):
-        """按 padding token 预算执行一组前向并保持 indices 对应顺序喵。"""
+        """按 padding token 预算分组下发给两段流水，保持 indices 对应顺序喵。
+
+        输入: 全部 token 行与本次要算的下标喵。
+        输出: 与 indices 同序的 BF16 比特矩阵列表喵。
+        预期: 分组只决定批形状；组内仍单线程顺序排进各自设备的流，
+              段 1 处理第 i 组时段 0 可以处理第 i+1 组喵。
+        """
         matrices: dict[int, np.ndarray] = {}
         ordered = sorted(indices, key=lambda index: len(token_batches[index]), reverse=True)
+        prepared: list[tuple[torch.Tensor, torch.Tensor]] = []
+        groups: list[list[int]] = []
         position = 0
         while position < len(ordered):
             group: list[int] = []
@@ -1428,23 +1447,8 @@ def create_transformers_gpu_encoder(
                     device=input_device,
                 )
                 attention_mask[local_index, :length] = 1
-            with torch.inference_mode():
-                output = model(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    use_cache=False,
-                    return_dict=True,
-                )
-                states = output.last_hidden_state
-                if states.dtype == torch.float16:
-                    raise RuntimeError("教师前向返回了 FP16 hidden，拒绝继续喵")
-                # 先按 BF16 回传可将 PCIe 数据量减半，再在 CPU 精确展开到 FP32喵。
-                states = states.cpu()
-            for local_index, batch_index in enumerate(group):
-                length = len(token_batches[batch_index])
-                matrices[batch_index] = (
-                    states[local_index, :length].view(torch.uint16).numpy()
-                )
+            prepared.append((input_ids, attention_mask))
+            groups.append(group)
             position += len(group)
             effective_tokens = sum(len(token_batches[index]) for index in group)
             print(
@@ -1454,6 +1458,20 @@ def create_transformers_gpu_encoder(
                 f"padding {used_padded_tokens - effective_tokens:,}喵",
                 flush=True,
             )
+        with torch.inference_mode():
+            for start in range(0, len(prepared), PIPELINE_WINDOW):
+                window = prepared[start : start + PIPELINE_WINDOW]
+                states = run_pipeline(window, stage0, stage1)
+                for group, state in zip(groups[start : start + len(window)], states):
+                    if state.dtype == torch.float16:
+                        raise RuntimeError("教师前向返回了 FP16 hidden，拒绝继续喵")
+                    # 先按 BF16 回传可将 PCIe 数据量减半，再在 CPU 精确展开到 FP32喵。
+                    host = state.cpu()
+                    for local_index, batch_index in enumerate(group):
+                        length = len(token_batches[batch_index])
+                        matrices[batch_index] = (
+                            host[local_index, :length].view(torch.uint16).numpy()
+                        )
         return [matrices[index] for index in indices]
 
     def encode(token_batches: list[list[int]]) -> list[Features]:
@@ -2726,6 +2744,140 @@ def _batch_gate(model_path: Path) -> int:
     return 0
 
 
+OVERLAP_GATE_ROWS = 16
+OVERLAP_GATE_WIDTH = 512
+OVERLAP_GATE_BATCHES = 12
+PIPELINE_WINDOW = 8
+
+
+def overlap_gate_kernel_metadata(account: str, runtime_cache: str, model_cache: str) -> dict:
+    """返回重叠测速 Kernel 的元数据喵。"""
+    return {
+        "id": f"{account}/moss-overlap-gate",
+        "title": "MOSS overlap gate",
+        "code_file": "kaggle_teacher.py",
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": True,
+        "enable_gpu": True,
+        "enable_internet": False,
+        "machine_shape": GPU_ACCELERATOR,
+        "dataset_sources": [runtime_cache],
+        "competition_sources": [],
+        "kernel_sources": [],
+        "model_sources": [model_cache],
+    }
+
+
+def _overlap_helpers():
+    """加载两段流水模块，单文件上传时用内嵌源码喵。"""
+    try:
+        from .overlap import (
+            build_stages,
+            run_pipeline,
+            run_synchronized,
+            stage_boundary,
+        )
+
+        return build_stages, run_pipeline, run_synchronized, stage_boundary
+    except ImportError:
+        if not EMBEDDED_OVERLAP:
+            raise
+        import sys as _sys
+        import types as _types
+
+        module = _types.ModuleType("overlap")
+        exec(compile(EMBEDDED_OVERLAP, "<overlap>", "exec"), module.__dict__)
+        _sys.modules["overlap"] = module
+        return (
+            module.build_stages,
+            module.run_pipeline,
+            module.run_synchronized,
+            module.stage_boundary,
+        )
+
+
+def _overlap_gate(model_path: Path) -> int:
+    """比较「一次只算一批」与「两段流水」的吞吐喵。
+
+    输入: 挂载好的教师模型目录喵。
+    输出: 进程退出码；结果以 ``OVERLAP_GATE_RESULT=`` 单行 JSON 打印喵。
+    预期: 两条路径跑同一组微批，流水路径不插入跨批同步；报告两个 token/s、
+          加速比与逐元素最大绝对误差喵。
+    """
+    import time
+
+    import torch
+    from transformers import Qwen3_5TextModel
+
+    build_stages, run_pipeline, run_synchronized, stage_boundary = _overlap_helpers()
+
+    print("[teacher] 流水门禁：CPU 加载开始喵", flush=True)
+    model = Qwen3_5TextModel.from_pretrained(
+        str(model_path),
+        dtype=torch.bfloat16,
+        low_cpu_mem_usage=True,
+        local_files_only=True,
+        attn_implementation="sdpa",
+    )
+    model.eval()
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+
+    costs = [sum(p.numel() for p in layer.parameters()) for layer in model.layers]
+    costs[0] += sum(p.numel() for p in model.embed_tokens.parameters())
+    split = stage_boundary(costs)
+    print(f"[teacher] 切点 split={split}喵", flush=True)
+    stage0, stage1 = build_stages(model, split, "cuda:0", "cuda:1")
+
+    generator = torch.Generator().manual_seed(20261205)
+    batches = [
+        (
+            torch.randint(
+                0,
+                VOCAB_SIZE,
+                (OVERLAP_GATE_ROWS, OVERLAP_GATE_WIDTH),
+                generator=generator,
+            ),
+            torch.ones(OVERLAP_GATE_ROWS, OVERLAP_GATE_WIDTH, dtype=torch.long),
+        )
+        for _ in range(OVERLAP_GATE_BATCHES)
+    ]
+    tokens = OVERLAP_GATE_ROWS * OVERLAP_GATE_WIDTH
+
+    with torch.inference_mode():
+        reference = stage1(stage0(batches[0])).float().cpu()
+    torch.cuda.synchronize()
+
+    with torch.inference_mode():
+        started = time.monotonic()
+        serial_outputs = run_synchronized(batches, stage0, stage1)
+        serial_seconds = time.monotonic() - started
+
+        started = time.monotonic()
+        piped_outputs = run_pipeline(batches, stage0, stage1)
+        torch.cuda.synchronize()
+        piped_seconds = time.monotonic() - started
+
+    max_abs = max(
+        float((piped.float().cpu() - serial).abs().max())
+        for piped, serial in zip(piped_outputs, serial_outputs)
+    )
+    max_abs_first = float((piped_outputs[0].float().cpu() - reference).abs().max())
+    result = {
+        "micro_batches": len(batches),
+        "serial_tokens_per_second": tokens * len(batches) / max(serial_seconds, 1e-6),
+        "pipeline_tokens_per_second": tokens * len(batches) / max(piped_seconds, 1e-6),
+        "speedup": (tokens * len(batches) / max(piped_seconds, 1e-6))
+        / max(tokens * len(batches) / max(serial_seconds, 1e-6), 1e-6),
+        "max_absolute": max_abs,
+        "max_absolute_first": max_abs_first,
+        "split": split,
+    }
+    print("OVERLAP_GATE_RESULT=" + json.dumps(result, ensure_ascii=False), flush=True)
+    return 0
+
+
 def runtime_main() -> int:
     """解析启动器写入的运行配置并恢复教师缓存任务喵。"""
     config = json.loads(RUNTIME_CONFIG_JSON)
@@ -2733,6 +2885,18 @@ def runtime_main() -> int:
         raise RuntimeError("运行配置为空，请用本地启动器推送脚本喵")
     if config.get("runtime_preflight"):
         return runtime_preflight()
+    if config.get("overlap_gate"):
+        gate_root = Path("/kaggle/input")
+        if os.environ.get("MOSS_TEACHER_GPU_RUNTIME") != "1":
+            gate_model = mounted_teacher_model(gate_root)
+            gate_runtime = mounted_runtime_bundle(gate_root)
+            _gpu_runtime_mount_and_restart(gate_runtime, gate_model)
+            raise AssertionError("os.execve 没有替换进程喵")
+        gate_model_path = Path(os.environ["MOSS_TEACHER_MODEL_PATH"])
+        print("[teacher] GPU runtime import 开始喵", flush=True)
+        _gpu_runtime_fingerprint()
+        print("[teacher] GPU runtime import 完成喵", flush=True)
+        return _overlap_gate(gate_model_path)
     if config.get("batch_gate"):
         gate_root = Path("/kaggle/input")
         if os.environ.get("MOSS_TEACHER_GPU_RUNTIME") != "1":
@@ -3090,6 +3254,17 @@ def stage_kernel(
         ensure_ascii=False,
     )
     text = marker.sub(f"RUNTIME_CONFIG_JSON = {embedded}", text)
+    helper_source = source.with_name("overlap.py")
+    if helper_source.is_file():
+        helper_marker = re.compile(r'^EMBEDDED_OVERLAP = ""$', re.MULTILINE)
+        if len(helper_marker.findall(text)) != 1:
+            raise RuntimeError("重叠源码占位符数量不对喵")
+        helper_text = helper_source.read_text(encoding="utf-8")
+        text = helper_marker.sub(
+            lambda _match: "EMBEDDED_OVERLAP = "
+            + json.dumps(helper_text, ensure_ascii=False),
+            text,
+        )
     (directory / "kaggle_teacher.py").write_text(text, encoding="utf-8")
     (directory / "kernel-metadata.json").write_text(
         json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -3122,6 +3297,39 @@ def launch(args: argparse.Namespace) -> int:
             response = api.kernels_push(str(stage), timeout=str(3 * 3600), no_run=False)
         print(
             f"已推送 {account}/moss-runtime-mount-preflight "
+            f"v{response.version_number}：{response.url}喵",
+            flush=True,
+        )
+        return 0
+    if args.overlap_gate:
+        runtime_cache = require_owned_dataset(
+            api,
+            account,
+            GPU_RUNTIME_CACHE_PREFIX,
+            "GPU 运行时缓存",
+        )
+        model_cache = require_owned_model(api, account)
+        metadata = overlap_gate_kernel_metadata(account, runtime_cache, model_cache)
+        runtime_config = {
+            "account": account,
+            "overlap_gate": True,
+            "runtime_cache": runtime_cache,
+            "model_cache": model_cache,
+        }
+        with tempfile.TemporaryDirectory(prefix="moss-overlap-gate-") as temporary:
+            stage = Path(temporary)
+            stage_kernel(stage, Path(__file__).resolve(), metadata, runtime_config)
+            if args.dry_run:
+                print(json.dumps(metadata, ensure_ascii=False, indent=2))
+                return 0
+            response = api.kernels_push(
+                str(stage),
+                timeout=str(3600),
+                acc=GPU_ACCELERATOR,
+                no_run=False,
+            )
+        print(
+            f"已推送 {account}/moss-overlap-gate "
             f"v{response.version_number}：{response.url}喵",
             flush=True,
         )
@@ -3413,6 +3621,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--batch-gate",
         action="store_true",
         help="双 T4 上比较 8,192 与 12,288 批形状的吞吐与一致性喵",
+    )
+    parser.add_argument(
+        "--overlap-gate",
+        action="store_true",
+        help="双 T4 上比较串行与两段重叠的吞吐与一致性喵",
     )
     parser.add_argument("--dry-run", action="store_true", help="只显示生成元数据，不推送")
     return parser

@@ -84,7 +84,7 @@ python src/scripts/kaggle_teacher.py --gpu
 
 登录账号由 `kaggle auth login` 的本地登录态提供，脚本运行时会读取，仓库中不保存用户名喵。先在免费 CPU Kernel 中运行缓存构建器，生成账号自己的 `moss-teacher-gpu-runtime-v2` 私有 Dataset 和 `qwen3-5-9b-bf16/Transformers/default` 私有 Model喵。GPU 教师启动时分别作为 Dataset 与 Model source 挂载，不会重新 pip 安装或下载模型喵。
 
-GPU 缓存固定 `torch 2.14.0`、`torchvision 0.29.0`、`transformers 5.21.0`、Accelerate 1.15.0 和 FLA 0.6 喵。Tesla T4 的计算能力为 7.5，vLLM 明确拒绝该设备上的 BF16，因此 GPU 教师使用 `Qwen3_5TextModel`、`torch.bfloat16` 和 Accelerate `device_map="auto"` 把参数分布到两张 T4，不经过 vLLM 喵。前向开始前会在两张卡上实际执行 BF16 矩阵乘法，加载后还会拒绝任何 FP16 参数、CPU 参数或未覆盖双卡的放置结果喵。每个输入块再按 padded token 预算拆成微批并恢复原序，立即打印每批 token/s喵。
+GPU 缓存固定 `torch 2.14.0`、`torchvision 0.29.0`、`transformers 5.21.0`、Accelerate 1.15.0 和 FLA 0.6 喵。Tesla T4 的计算能力为 7.5，vLLM 明确拒绝该设备上的 BF16，因此 GPU 教师使用 `Qwen3_5TextModel` 与 `torch.bfloat16`，不经过 vLLM 喵。模型先载入 CPU，再按每层参数量算出切点，把 embedding 与前若干层搬到第一张 T4、其余层与 norm 搬到第二张，全程手动 `Module.to`，不使用 Accelerate 的 `device_map` 钩子喵。前向开始前会在两张卡上实际执行 BF16 矩阵乘法，加载后还会拒绝任何 FP16 参数、CPU 参数或未覆盖双卡的放置结果喵。每个输入块按 padded token 预算拆成微批后单线程交替下发：段 1 在第二张卡算第 `i` 批时，段 0 已在第一张卡算第 `i+1` 批，批间不插同步喵。逐批打印 token/s，微批结果按原序拼回喵。
 
 可选参数 `--corpus owner/dataset`、`--corpus-version N`、`--shard-gib 15` 和 `--session-hours 12` 用于切换到别的语料或调整单片大小喵。GPU 单会话按 Kaggle 上限最多使用 12 小时，TPU 最多使用 9 小时，运行时仍预留 20 分钟收尾喵。TPU 后端使用 `--backend tpu` 和 `TpuV5E8`，GPU 后端使用 `--backend gpu` 或简写 `--gpu`喵。
 
