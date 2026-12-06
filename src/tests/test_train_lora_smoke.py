@@ -292,6 +292,145 @@ def _write_projection(path: Path) -> None:
     )
 
 
+def test_train_lora_batched_tokens_runs_one_step(tmp_path: Path) -> None:
+    """--batch-tokens 应把多条短 prompt 合成一个微步并正常导出喵。"""
+    from scripts.train_lora import main
+
+    target_tokenizer_path = tmp_path / "target-tokenizer.json"
+    _write_word_tokenizer(target_tokenizer_path)
+    student = tmp_path / "student"
+    _write_tiny_student(student)
+    moss = tmp_path / "moss"
+    _write_moss_component(moss)
+    input_root = tmp_path / "input"
+    prompts = _write_teacher_cache(
+        input_root, target_tokenizer_path, ["cat", "cat cat", "cat cat cat"]
+    )
+    projection = tmp_path / "projection.safetensors"
+    _write_projection(projection)
+    output = tmp_path / "output"
+
+    code = main(
+        [
+            "--input-root",
+            str(input_root),
+            "--prompts",
+            str(prompts),
+            "--student",
+            str(student),
+            "--tokenizer-file",
+            str(target_tokenizer_path),
+            "--target-tokenizer-file",
+            str(target_tokenizer_path),
+            "--alignment",
+            "same_token",
+            "--projection",
+            str(projection),
+            "--moss-model",
+            str(moss),
+            "--output-dir",
+            str(output),
+            "--rank",
+            "2",
+            "--alpha",
+            "2",
+            "--lora-lr",
+            "1e-3",
+            "--projection-lr",
+            "1e-3",
+            "--epochs",
+            "1",
+            "--max-steps",
+            "1",
+            "--grad-accum",
+            "1",
+            "--batch-tokens",
+            "64",
+            "--max-batch-prompts",
+            "8",
+            "--dtype",
+            "float32",
+            "--save-every",
+            "1",
+            "--allow-cpu-smoke",
+            "--lora-target-modules",
+            "q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj",
+        ]
+    )
+    assert code == 0
+    assert (output / "checkpoint-1.safetensors").is_file()
+    assert (output / "projection_lora.safetensors").is_file()
+    assert "step=1 loss=" in (output / "train.log").read_text(encoding="utf-8")
+
+
+def test_train_lora_all_linear_targets_run_one_step(tmp_path: Path) -> None:
+    """--lora-target-modules all-linear 应自动发现线性层并完成一步喵。"""
+    from scripts.train_lora import main
+
+    target_tokenizer_path = tmp_path / "target-tokenizer.json"
+    _write_word_tokenizer(target_tokenizer_path)
+    student = tmp_path / "student"
+    _write_tiny_student(student)
+    moss = tmp_path / "moss"
+    _write_moss_component(moss)
+    input_root = tmp_path / "input"
+    prompts = _write_teacher_cache(input_root, target_tokenizer_path, "cat")
+    projection = tmp_path / "projection.safetensors"
+    _write_projection(projection)
+    output = tmp_path / "output"
+
+    code = main(
+        [
+            "--input-root",
+            str(input_root),
+            "--prompts",
+            str(prompts),
+            "--student",
+            str(student),
+            "--tokenizer-file",
+            str(target_tokenizer_path),
+            "--target-tokenizer-file",
+            str(target_tokenizer_path),
+            "--alignment",
+            "same_token",
+            "--projection",
+            str(projection),
+            "--moss-model",
+            str(moss),
+            "--output-dir",
+            str(output),
+            "--rank",
+            "2",
+            "--alpha",
+            "2",
+            "--epochs",
+            "1",
+            "--max-steps",
+            "1",
+            "--grad-accum",
+            "1",
+            "--dtype",
+            "float32",
+            "--save-every",
+            "1",
+            "--allow-cpu-smoke",
+            "--lora-target-modules",
+            "all-linear",
+        ]
+    )
+    assert code == 0
+    assert (output / "checkpoint-1.safetensors").is_file()
+    with safe_open(
+        str(output / "checkpoint-1.safetensors"),
+        framework="pt",
+        device="cpu",
+    ) as handle:
+        keys = list(handle.keys())
+    assert keys
+    assert all(".lora_" in key or key == "projection.weight" for key in keys)
+    assert all("vision" not in key.lower() and "visual" not in key.lower() for key in keys)
+
+
 def test_train_lora_defaults_to_bf16_and_rejects_fp16() -> None:
     """生产训练默认 bfloat16，fp16 由参数解析直接拒绝喵。"""
     from scripts.train_lora import _parse_args

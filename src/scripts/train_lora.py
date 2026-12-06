@@ -31,7 +31,11 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from moss_small_encoder.encode.encoder import TextEncoder
 from moss_small_encoder.tokenizer import MOSS_TEMPLATE
-from moss_small_encoder.train.alignment import pair_prompt_indices
+from moss_small_encoder.train.alignment import (
+    pair_prompt_indices,
+    partition_prompt_indices,
+    plan_prompt_batches,
+)
 from moss_small_encoder.train.cross_alignment import (
     build_alignment,
     detect_alignment_mode,
@@ -94,6 +98,18 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument(
+        "--batch-tokens",
+        type=int,
+        default=0,
+        help="每卡每个微步的 token 预算；0 表示保持旧的每条 prompt 一步喵",
+    )
+    parser.add_argument(
+        "--max-batch-prompts",
+        type=int,
+        default=256,
+        help="每卡每个微步最多几条 prompt，配合 --batch-tokens 使用喵",
+    )
+    parser.add_argument(
         "--dtype", choices=("bfloat16", "float32"), default="bfloat16"
     )
     parser.add_argument("--seed", type=int, default=42)
@@ -106,7 +122,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         action="store_true",
         help="允许单进程 CPU 小模型验证训练循环喵",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.batch_tokens < 0:
+        parser.error("--batch-tokens 必须非负喵")
+    if args.max_batch_prompts <= 0:
+        parser.error("--max-batch-prompts 必须大于 0喵")
+    return args
 
 
 def _find_prompts(input_root: Path) -> Path:
@@ -449,7 +470,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if int(lengths.max()) > 4096:
             raise ValueError("存在超过 4096 token 的 prompt喵")
         epochs = max(1, args.epochs)
-        estimated_batches = len(_prompt_pairs(len(rows), world_size))
+        if args.batch_tokens > 0:
+            local_indices = partition_prompt_indices(len(rows), rank, world_size)
+            batched_groups = plan_prompt_batches(
+                lengths,
+                prompt_indices=local_indices,
+                max_tokens=args.batch_tokens,
+                max_prompts=args.max_batch_prompts,
+            )
+            estimated_batches = len(batched_groups)
+        else:
+            batched_groups = None
+            estimated_batches = len(_prompt_pairs(len(rows), world_size))
         steps_per_epoch = max(
             1, math.ceil(estimated_batches / max(1, args.grad_accum))
         )
@@ -481,6 +513,161 @@ def main(argv: Sequence[str] | None = None) -> int:
         for epoch in range(start_epoch, epochs):
             if step >= total_steps:
                 break
+            if batched_groups is not None:
+                first_batch = (
+                    skip_groups * args.grad_accum if epoch == start_epoch else 0
+                )
+                for group_start in range(
+                    first_batch, len(batched_groups), args.grad_accum
+                ):
+                    if step >= total_steps:
+                        break
+                    group = batched_groups[
+                        group_start : group_start + args.grad_accum
+                    ]
+                    optimizer.zero_grad(set_to_none=True)
+                    loss_numerator = 0.0
+                    cosine_numerator = 0.0
+                    sample_count = 0
+                    for batch_index, batch in enumerate(group):
+                        alignments = [
+                            build_alignment(
+                                wrapped_texts[index],
+                                donor_tokenizer,
+                                target_tokenizer,
+                                alignment_mode,
+                            )
+                            for index in batch
+                        ]
+                        expected = [int(lengths[index]) for index in batch]
+                        actual = [
+                            alignment.target_length for alignment in alignments
+                        ]
+                        if actual != expected:
+                            raise ValueError(
+                                f"rank {rank} 的 token 长度与教师缓存不一致喵"
+                            )
+                        donor_ids = [
+                            alignment.donor_ids for alignment in alignments
+                        ]
+                        donor_lengths = [len(ids) for ids in donor_ids]
+                        width = max(donor_lengths)
+                        input_ids = torch.zeros(
+                            (len(batch), width),
+                            dtype=torch.long,
+                            device=device,
+                        )
+                        attention_mask = torch.zeros(
+                            (len(batch), width),
+                            dtype=torch.bool,
+                            device=device,
+                        )
+                        for row, ids in enumerate(donor_ids):
+                            input_ids[row, : len(ids)] = torch.tensor(
+                                ids, dtype=torch.long, device=device
+                            )
+                            attention_mask[row, : len(ids)] = True
+                        metadata = [
+                            (
+                                torch.tensor(
+                                    alignment.gather_indices,
+                                    dtype=torch.long,
+                                )
+                                if alignment.gather_indices is not None
+                                else None,
+                                alignment.overlap_matrix,
+                                alignment.target_length,
+                            )
+                            for alignment in alignments
+                        ]
+                        teacher_flat = torch.from_numpy(
+                            cache.read_prompts(batch, drop_first=False)
+                        ).to(device=device, dtype=dtype)
+                        max_target = max(expected)
+                        teacher = torch.zeros(
+                            (
+                                len(batch),
+                                max_target,
+                                teacher_flat.shape[1],
+                            ),
+                            dtype=dtype,
+                            device=device,
+                        )
+                        offset = 0
+                        for row, length in enumerate(expected):
+                            teacher[row, :length] = teacher_flat[
+                                offset : offset + length
+                            ]
+                            offset += length
+                        sync_context = (
+                            ddp_model.no_sync()
+                            if (
+                                world_size > 1
+                                and batch_index + 1 < len(group)
+                            )
+                            else nullcontext()
+                        )
+                        with sync_context, torch.autocast(
+                            device_type=device.type,
+                            dtype=dtype,
+                            enabled=amp_enabled,
+                        ):
+                            projected, body_mask = ddp_model(
+                                input_ids,
+                                attention_mask,
+                                donor_lengths=donor_lengths,
+                                alignments=metadata,
+                            )
+                            loss, cosine = functional_projection_loss(
+                                text_embedder,
+                                projected,
+                                teacher,
+                                body_mask,
+                                rope_factory,
+                            )
+                            scaled_loss = loss / len(group)
+                        scaled_loss.backward()
+                        loss_numerator += float(loss.detach().cpu())
+                        cosine_numerator += float(cosine.cpu())
+                        sample_count += len(batch)
+                    torch.nn.utils.clip_grad_norm_(
+                        trainable, args.max_grad_norm
+                    )
+                    optimizer.step()
+                    scheduler.step()
+                    step += 1
+                    stats = torch.tensor(
+                        [
+                            loss_numerator,
+                            cosine_numerator,
+                            float(sample_count * world_size),
+                        ],
+                        device=device,
+                    )
+                    if world_size > 1:
+                        torch.distributed.all_reduce(stats)
+                    if rank == 0:
+                        loss_value, cosine_value, count = stats.tolist()
+                        loss_value /= max(count, 1.0)
+                        cosine_value /= max(count, 1.0)
+                        message = (
+                            f"step={step} loss={loss_value:.6f} "
+                            f"cosine={cosine_value:.6f}"
+                        )
+                        print(message, flush=True)
+                        log_handle.write(message + "\n")
+                    if step % args.save_every == 0 or step == total_steps:
+                        if rank == 0:
+                            _checkpoint(
+                                model,
+                                optimizer,
+                                scheduler,
+                                args.output_dir,
+                                step,
+                            )
+                        if world_size > 1:
+                            torch.distributed.barrier()
+                continue
             batches = _prompt_pairs(len(rows), world_size)
             first_group = (
                 skip_groups * args.grad_accum if epoch == start_epoch else 0

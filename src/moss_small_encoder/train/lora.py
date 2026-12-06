@@ -233,8 +233,27 @@ class FunctionalStudentModel(torch.nn.Module):
         *,
         gather_indices: torch.Tensor | None = None,
         overlap_matrix: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """返回带 sink 的 `[B,T,4096]` 学生条件喵。"""
+        donor_lengths: Sequence[int] | None = None,
+        alignments: Sequence[
+            tuple[torch.Tensor | None, torch.Tensor | None, int]
+        ]
+        | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """返回带 sink 的 `[B,T,4096]` 学生条件喵。
+
+        输入:
+            input_ids/attention_mask: 右 padding 后的 `[B,T_donor]` 学生输入。
+            gather_indices/overlap_matrix: 单条 prompt 的对齐方式，二选一。
+            donor_lengths: 批量模式下每条 prompt 的真实学生 token 数。
+            alignments: 批量模式下每条的 `(gather, overlap, target_length)`。
+        输出:
+            单条模式返回 `[B,T_target,4096]`；批量模式返回
+            `(students, body_mask)`，`body_mask` 为 `[B,T_target]`，已排除
+            padding 与 token0 sink。
+        预期:
+            批量模式只对每条真实 token 做 gather/重采样，再补齐到同一长度；
+            padding 位置不会进入 loss喵。
+        """
         with capture_taps(self.text_model, self.taps) as captured:
             self.text_model(
                 input_ids=input_ids,
@@ -245,6 +264,45 @@ class FunctionalStudentModel(torch.nn.Module):
         if missing:
             raise RuntimeError(f"没有捕获到 taps {missing}喵")
         features = torch.cat([captured[tap] for tap in self.taps], dim=-1)
+        if alignments is not None:
+            if donor_lengths is None:
+                raise ValueError("批量对齐需要 donor_lengths喵")
+            max_target = max(target for _, _, target in alignments)
+            padded = features.new_zeros(
+                (features.shape[0], max_target, features.shape[-1])
+            )
+            body_mask = torch.zeros(
+                (features.shape[0], max_target),
+                dtype=torch.bool,
+                device=features.device,
+            )
+            for row, (gather, overlap, target) in enumerate(alignments):
+                row_features = features[row, : int(donor_lengths[row])]
+                if gather is not None:
+                    row_aligned = row_features.index_select(
+                        0, gather.to(features.device)
+                    )
+                elif overlap is not None:
+                    row_aligned = (
+                        overlap.to(
+                            device=features.device, dtype=features.dtype
+                        )
+                        @ row_features
+                    )
+                else:
+                    raise ValueError(
+                        "批量对齐缺少 gather_indices 或 overlap_matrix喵"
+                    )
+                if int(row_aligned.shape[0]) != int(target):
+                    raise ValueError(
+                        f"第 {row} 条对齐后 {int(row_aligned.shape[0])} token，"
+                        f"预期 {int(target)}喵"
+                    )
+                padded[row, : int(target)] = row_aligned
+                body_mask[row, : int(target)] = True
+            projected = self.projection(padded)
+            body_mask[:, 0] = False
+            return projected, body_mask
         if gather_indices is not None and overlap_matrix is not None:
             raise ValueError("gather_indices 和 overlap_matrix 只能给一个喵")
         if gather_indices is not None:
