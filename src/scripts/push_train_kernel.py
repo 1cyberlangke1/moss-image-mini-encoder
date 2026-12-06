@@ -36,6 +36,22 @@ DONE_SLUG = "moss-teacher-gpu-v1-done"
 KERNEL_SLUG = "moss-train-projection"
 PUBLIC_REPO = "https://github.com/1cyberlangke1/moss-image-mini-encoder.git"
 
+# Kernel 会 clone 公开仓库，但本地工作区可能领先远端；把这些文件随 Kernel 内嵌，
+# clone 后覆盖，保证 Kaggle 跑的就是当前实现，不依赖 GitHub 推送喵。
+OVERLAY_FILES = (
+    "src/moss_small_encoder/__init__.py",
+    "src/moss_small_encoder/tokenizer.py",
+    "src/moss_small_encoder/train/__init__.py",
+    "src/moss_small_encoder/train/alignment.py",
+    "src/moss_small_encoder/train/cross_alignment.py",
+    "src/moss_small_encoder/train/ridge.py",
+    "src/moss_small_encoder/train/projection.py",
+    "src/moss_small_encoder/train/sharded.py",
+    "src/moss_small_encoder/train/export.py",
+    "src/moss_small_encoder/train/taps.py",
+    "src/scripts/train_projection.py",
+)
+
 # 自包含运行脚本：Kernel 只上传一个代码文件，所以依赖在启动时安装、
 # 仓库在启动时 clone，绝不把本机路径或账号写进脚本喵。
 RUNNER_TEMPLATE = '''\
@@ -57,6 +73,7 @@ from pathlib import Path
 REPO_URL = {repo_url!r}
 REPO_DIR = Path("/kaggle/working/moss-image-mini-encoder")
 PROJECTION_ARGS = json.loads({projection_args!r})
+SOURCE_OVERLAY = {source_overlay!r}
 RUNTIME_PACKAGES = json.loads({runtime_packages!r})
 
 
@@ -66,26 +83,102 @@ def _run(command: list[str]) -> None:
     subprocess.run(command, check=True)
 
 
+def _resolve_student(source: str) -> str:
+    """把 Kaggle 模型挂载解析到含 config.json 的目录喵。
+
+    输入:
+        source: 预期挂载路径或 HuggingFace 仓库 ID。
+    输出:
+        含 `config.json` 的本地目录，或原 HF ID。
+    预期:
+        绝对路径在挂载层级与大小写不一致时，按 instance slug 在
+        `/kaggle/input` 下唯一匹配；找不到就直接失败，不静默联网喵。
+    """
+    path = Path(source)
+    if path.is_dir() and (path / "config.json").is_file():
+        return str(path)
+    if not source.startswith("/"):
+        return source
+    slug = path.name.lower()
+    matches = [
+        config.parent
+        for config in Path("/kaggle/input").rglob("config.json")
+        if slug and slug in str(config.parent).lower()
+    ]
+    if len(matches) == 1:
+        return str(matches[0])
+    entries = sorted(path.name for path in Path("/kaggle/input").iterdir())
+    raise FileNotFoundError(
+        f"找不到学生模型目录 {{source}}，候选 "
+        f"{{[str(item) for item in matches[:5]]}}，input 顶层={{entries}}喵"
+    )
+
+
 def main() -> int:
     """安装依赖、clone 仓库并调用闭式投影拟合喵。"""
     _run([sys.executable, "-m", "pip", "install", "-q", *RUNTIME_PACKAGES])
     if not (REPO_DIR / "src" / "scripts" / "train_projection.py").is_file():
         _run(["git", "clone", "--depth", "1", REPO_URL, str(REPO_DIR)])
+    for relative, content in SOURCE_OVERLAY.items():
+        target = REPO_DIR / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    print(f"[train] overlay={{len(SOURCE_OVERLAY)}} files喵", flush=True)
     sys.path.insert(0, str(REPO_DIR / "src" / "scripts"))
     sys.path.insert(0, str(REPO_DIR / "src"))
+    import torch
+    import transformers
+
+    print(
+        f"[env] torch={{torch.__version__}} cuda={{torch.cuda.is_available()}} "
+        f"devices={{torch.cuda.device_count()}} "
+        f"transformers={{transformers.__version__}}喵",
+        flush=True,
+    )
+    if torch.cuda.is_available():
+        for index in range(torch.cuda.device_count()):
+            props = torch.cuda.get_device_properties(index)
+            free, total = torch.cuda.mem_get_info(index)
+            print(
+                f"[env] gpu{{index}}={{props.name}} "
+                f"total={{total / 2**30:.1f}}GiB "
+                f"free={{free / 2**30:.1f}}GiB喵",
+                flush=True,
+            )
+    input_root = Path("/kaggle/input")
+    if input_root.is_dir():
+        print(
+            f"[train] inputs={{sorted(path.name for path in input_root.iterdir())}}喵",
+            flush=True,
+        )
     import train_projection
 
+    student = _resolve_student(PROJECTION_ARGS["student"])
+    print(f"[train] student={{student}}喵", flush=True)
     argv = [
         "--input-root", "/kaggle/input",
-        "--student", PROJECTION_ARGS["student"],
+        "--student", student,
         "--output", PROJECTION_ARGS["output"],
+        "--dtype", PROJECTION_ARGS["dtype"],
         "--ridge-lambda", str(PROJECTION_ARGS["ridge_lambda"]),
         "--max-batch-tokens", str(PROJECTION_ARGS["max_batch_tokens"]),
         "--max-batch-prompts", str(PROJECTION_ARGS["max_batch_prompts"]),
+        "--max-padded-tokens", str(PROJECTION_ARGS["max_padded_tokens"]),
         "--checkpoint-every", str(PROJECTION_ARGS["checkpoint_every"]),
     ]
     if PROJECTION_ARGS.get("limit_prompts") is not None:
         argv += ["--limit-prompts", str(PROJECTION_ARGS["limit_prompts"])]
+    if PROJECTION_ARGS.get("auto_batch"):
+        argv += [
+            "--auto-batch",
+            "--auto-batch-fraction",
+            str(PROJECTION_ARGS["auto_batch_fraction"]),
+        ]
+    if PROJECTION_ARGS.get("state_dataset"):
+        argv += [
+            "--state-dataset", PROJECTION_ARGS["state_dataset"],
+            "--state-upload-every", str(PROJECTION_ARGS["state_upload_every"]),
+        ]
     print("[train] argv:", " ".join(argv), flush=True)
     return train_projection.main(argv)
 
@@ -175,24 +268,32 @@ def _require_nonempty(ref: str, label: str, item: DatasetItem) -> None:
 
 
 def collect_training_sources(
-    api: KaggleLike, account: str
+    api: KaggleLike, account: str, extra: Sequence[str] = ()
 ) -> tuple[str, list[str], str]:
     """收集语料、连续教师分片与完成索引，全部来自当前账号喵。
 
-    输入: kaggle 客户端与当前账号。
+    输入:
+        api: kaggle 客户端。
+        account: 当前账号。
+        extra: 显式补片引用；只接受当前账号下 `moss-teacher-gpu-v1-pNNNN`。
     输出: `(corpus_ref, part_refs, done_ref)`。
     预期:
         - 教师分片必须从 p0001 开始连续，缺片直接失败；
-        - 语料与完成索引必须存在且非空；
-        - 返回顺序仅由 slug 序号决定，与 API 返回顺序无关喵。
+        - 列表接口漏掉的分片可由 `extra` 补齐；
+        - 语料与完成索引必须存在且非空喵。
     """
     corpus = discover_owned(api, account, CORPUS_SLUG)
     if corpus != [f"{account}/{CORPUS_SLUG}"]:
         raise RuntimeError(f"缺少语料数据集 {account}/{CORPUS_SLUG}喵")
 
+    refs = set(discover_owned(api, account, TEACHER_PREFIX))
+    for ref in extra:
+        owner, _, slug = str(ref).partition("/")
+        if owner == account and slug.startswith(TEACHER_PREFIX):
+            refs.add(str(ref))
     parts: list[tuple[int, str]] = []
     pattern = re.compile(rf"^{re.escape(TEACHER_PREFIX)}(\d{{4}})$")
-    for ref in discover_owned(api, account, TEACHER_PREFIX):
+    for ref in sorted(refs):
         slug = ref.split("/", 1)[1]
         match = pattern.fullmatch(slug)
         if match is None:
@@ -216,32 +317,61 @@ def build_kernel_metadata(
     account: str,
     *,
     sources: Iterable[str],
+    model_sources: Iterable[str] = (),
+    enable_gpu: bool = True,
     kernel_slug: str = KERNEL_SLUG,
     code_file: str = "kaggle_train.py",
 ) -> dict:
-    """生成 Kernel 元数据：GPU、联网、自动挂载全部训练来源喵。
+    """生成 Kernel 元数据：自动挂载训练来源与学生模型喵。
 
-    输入: 当前账号、数据集引用、Kernel slug 与代码文件名。
-    输出: 可直接写盘的字典。
-    预期: 不包含任何硬编码账号；`dataset_sources` 即平台启动前自动挂载的清单喵。
+    输入:
+        account: Kaggle 用户名。
+        sources: 语料与教师分片等 Dataset 引用。
+        model_sources: Kaggle Model 引用，按 `owner/model/framework/instance/version`。
+        enable_gpu: True 用 T4×2，False 用 CPU 做环境预检。
+    输出:
+        可直接写盘的字典。
+    预期:
+        不包含任何硬编码账号；GPU 关闭时不写 `machine_shape`喵。
     """
-    return {
+    metadata = {
         "id": f"{account}/{kernel_slug}",
-        "title": "MOSS Train Projection",
+        "title": kernel_slug.replace("-", " ").title(),
         "code_file": code_file,
         "language": "python",
         "kernel_type": "script",
         "is_private": True,
-        "enable_gpu": True,
+        "enable_gpu": bool(enable_gpu),
         "enable_tpu": False,
         "enable_internet": True,
-        "machine_shape": "NvidiaTeslaT4",
         "docker_image_pinning_type": "latest",
         "dataset_sources": list(sources),
         "competition_sources": [],
         "kernel_sources": [],
-        "model_sources": [],
+        "model_sources": list(model_sources),
     }
+    if enable_gpu:
+        metadata["machine_shape"] = "NvidiaTeslaT4"
+    return metadata
+
+
+def collect_source_overlay(root: Path) -> dict[str, str]:
+    """收集当前工作区里 Kernel 需要的源码，供 clone 后覆盖喵。
+
+    输入:
+        root: 仓库根目录。
+    输出:
+        `相对路径 -> 源码文本`，路径统一用 `/`。
+    预期:
+        缺任何一个文件立即失败，避免 Kernel 静默跑旧代码喵。
+    """
+    overlay: dict[str, str] = {}
+    for relative in OVERLAY_FILES:
+        path = Path(root) / relative
+        if not path.is_file():
+            raise FileNotFoundError(f"覆盖源码缺少 {path}喵")
+        overlay[relative] = path.read_text(encoding="utf-8")
+    return overlay
 
 
 def render_runner(
@@ -254,23 +384,39 @@ def render_runner(
     checkpoint_every: int,
     limit_prompts: int | None,
     runtime_packages: Sequence[str],
+    dtype: str = "bfloat16",
+    max_padded_tokens: int = 0,
+    auto_batch: bool = False,
+    auto_batch_fraction: float = 0.85,
+    state_dataset: str = "",
+    state_upload_every: int = 2,
+    source_overlay: dict[str, str] | None = None,
     repo_url: str = PUBLIC_REPO,
 ) -> str:
     """生成自包含 Kernel 脚本，账号与挂载清单都不进脚本喵。
 
-    输入: 投影拟合参数与运行依赖列表。
-    输出: 可直接作为 `code_file` 的 Python 源码。
-    预期: 脚本只依赖公开仓库地址和 /kaggle/input 自动挂载，不出现用户名喵。
+    输入:
+        投影拟合参数、学生加载精度与运行依赖列表。
+    输出:
+        可直接作为 `code_file` 的 Python 源码。
+    预期:
+        脚本只依赖公开仓库地址和 /kaggle/input 自动挂载，不出现用户名喵。
     """
     projection_args = json.dumps(
         {
             "student": student,
             "output": output,
+            "dtype": dtype,
             "ridge_lambda": ridge_lambda,
             "max_batch_tokens": max_batch_tokens,
             "max_batch_prompts": max_batch_prompts,
+            "max_padded_tokens": max_padded_tokens,
+            "auto_batch": bool(auto_batch),
+            "auto_batch_fraction": auto_batch_fraction,
             "checkpoint_every": checkpoint_every,
             "limit_prompts": limit_prompts,
+            "state_dataset": state_dataset,
+            "state_upload_every": state_upload_every,
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -278,6 +424,7 @@ def render_runner(
     return RUNNER_TEMPLATE.format(
         repo_url=repo_url,
         projection_args=projection_args,
+        source_overlay=dict(source_overlay or {}),
         runtime_packages=json.dumps(list(runtime_packages), ensure_ascii=False),
     )
 
@@ -305,14 +452,65 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="只发现与生成，不推送喵")
     parser.add_argument("--no-run", action="store_true", help="推送但不立即运行喵")
+    parser.add_argument(
+        "--cpu",
+        action="store_true",
+        help="关闭 GPU，用 CPU 做环境与模型预检喵",
+    )
     parser.add_argument("--kernel-slug", default=KERNEL_SLUG)
     parser.add_argument("--student", default="Qwen/Qwen3.5-0.8B")
+    parser.add_argument(
+        "--model-source",
+        action="append",
+        default=None,
+        help="Kaggle Model 引用，可重复；格式 owner/model/framework/instance/version喵",
+    )
+    parser.add_argument(
+        "--extra-dataset",
+        action="append",
+        default=None,
+        help="额外挂载的数据集引用，可重复，例如学生模型数据集喵",
+    )
     parser.add_argument("--output", default="/kaggle/working/projection.safetensors")
+    parser.add_argument(
+        "--dtype",
+        choices=("bfloat16", "float16", "float32"),
+        default="bfloat16",
+        help="学生前向精度，默认 bfloat16喵",
+    )
     parser.add_argument("--ridge-lambda", type=float, default=10000.0)
     parser.add_argument("--max-batch-tokens", type=int, default=16384)
     parser.add_argument("--max-batch-prompts", type=int, default=64)
+    parser.add_argument(
+        "--max-padded-tokens",
+        type=int,
+        default=0,
+        help="每批补齐后 token 上限；0 表示 max-batch-tokens 的两倍喵",
+    )
     parser.add_argument("--checkpoint-every", type=int, default=100)
     parser.add_argument("--limit-prompts", type=int)
+    parser.add_argument(
+        "--auto-batch",
+        action="store_true",
+        help="启动时按显存探测最大可行 batch 预算喵",
+    )
+    parser.add_argument(
+        "--auto-batch-fraction",
+        type=float,
+        default=0.85,
+        help="自动 batch 允许占用的显存比例喵",
+    )
+    parser.add_argument(
+        "--state-dataset",
+        default="",
+        help="跨会话断点的 Kaggle Dataset（owner/slug），空表示不持久化喵",
+    )
+    parser.add_argument(
+        "--state-upload-every",
+        type=int,
+        default=2,
+        help="每几次 checkpoint 上传一次断点喵",
+    )
     parser.add_argument(
         "--runtime-packages",
         default="transformers==5.21.0,tokenizers==0.23.3,comfy-kitchen==0.2.40",
@@ -321,23 +519,50 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.ridge_lambda < 0:
         parser.error("--ridge-lambda 必须非负喵")
+    if args.state_upload_every < 0:
+        parser.error("--state-upload-every 必须非负喵")
+    if args.state_dataset and "/" not in args.state_dataset:
+        parser.error("--state-dataset 必须是 owner/slug喵")
+    if not 0 < args.auto_batch_fraction <= 1:
+        parser.error("--auto-batch-fraction 必须在 (0, 1] 内喵")
     return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """发现账号与数据集，生成 Kernel，按需推送并启动喵。"""
+    try:
+        import truststore
+
+        truststore.inject_into_ssl()
+    except ImportError:
+        pass
     from kaggle.api.kaggle_api_extended import KaggleApi
 
     args = _parse_args(argv)
     api = KaggleApi()
     api.authenticate()
     account = current_username(api)
-    corpus, parts, done = collect_training_sources(api, account)
-    sources = [corpus, *parts, done]
+    corpus, parts, done = collect_training_sources(
+        api, account, args.extra_dataset or ()
+    )
+    sources = list(
+        dict.fromkeys([corpus, *parts, done, *(args.extra_dataset or [])])
+    )
+    if args.state_dataset and args.state_dataset not in sources:
+        sources.append(args.state_dataset)
+    model_sources = list(args.model_source or [])
     metadata = build_kernel_metadata(
-        account, sources=sources, kernel_slug=args.kernel_slug
+        account,
+        sources=sources,
+        model_sources=model_sources,
+        enable_gpu=not args.cpu,
+        kernel_slug=args.kernel_slug,
     )
     packages = [item.strip() for item in args.runtime_packages.split(",") if item.strip()]
+    if args.state_dataset and not any(
+        package.split("==")[0] == "kagglehub" for package in packages
+    ):
+        packages.append("kagglehub")
     runner = render_runner(
         student=args.student,
         output=args.output,
@@ -347,11 +572,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         checkpoint_every=args.checkpoint_every,
         limit_prompts=args.limit_prompts,
         runtime_packages=packages,
+        dtype=args.dtype,
+        max_padded_tokens=args.max_padded_tokens,
+        auto_batch=args.auto_batch,
+        auto_batch_fraction=args.auto_batch_fraction,
+        state_dataset=args.state_dataset,
+        state_upload_every=args.state_upload_every,
+        source_overlay=collect_source_overlay(ROOT),
     )
     stage = stage_kernel(STAGE, metadata, runner)
     print(f"[push] account={account}喵")
     print(f"[push] stage={stage}喵")
+    print(f"[push] overlay={len(collect_source_overlay(ROOT))} files喵")
     print(f"[push] datasets={len(sources)} -> {json.dumps(sources, ensure_ascii=False)}喵")
+    print(f"[push] models={json.dumps(model_sources, ensure_ascii=False)} gpu={not args.cpu}喵")
+    print(
+        f"[push] state={args.state_dataset or 'off'} "
+        f"upload_every={args.state_upload_every}喵"
+    )
     if args.dry_run:
         print("[push] dry-run，只生成不推送喵")
         return 0

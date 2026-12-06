@@ -242,6 +242,223 @@ def test_ridge_norm_matches_training_target_variance() -> None:
     assert ratio == pytest.approx(1.0, rel=2e-4)
 
 
+def test_batches_respect_padded_token_cap() -> None:
+    """补齐后 token 上限必须挡住「一条超长加一堆超短」的批喵。"""
+    from moss_small_encoder.train.alignment import plan_prompt_batches
+
+    lengths = [100] + [1] * 8
+    batches = plan_prompt_batches(
+        lengths,
+        max_tokens=10_000,
+        max_prompts=100,
+        max_padded_tokens=250,
+    )
+    for batch in batches:
+        padded = len(batch) * max(lengths[index] for index in batch)
+        assert padded <= 250
+    assert [index for batch in batches for index in batch] == list(range(len(lengths)))
+
+
+def test_add_tensor_matches_numpy_add() -> None:
+    """GPU 直通累加与 numpy 累加必须给出同一统计量喵。"""
+    from moss_small_encoder.train.ridge import RidgeAccumulator
+
+    rng = np.random.default_rng(5)
+    x = rng.normal(size=(63, 7)).astype(np.float32)
+    y = rng.normal(size=(63, 3)).astype(np.float32)
+    lengths = [21, 20, 22]
+    numpy_acc = RidgeAccumulator(7, 3, drop_first=1, device="cpu")
+    numpy_acc.add(x, y, lengths=lengths)
+    tensor_acc = RidgeAccumulator(7, 3, drop_first=1, device="cpu")
+    tensor_acc.add_tensor(
+        torch.from_numpy(x), torch.from_numpy(y), lengths=lengths
+    )
+    assert tensor_acc.n == numpy_acc.n == 60
+    for name in ("xx", "xy", "sx", "sy", "sx2", "sy2"):
+        assert torch.allclose(
+            getattr(tensor_acc, name), getattr(numpy_acc, name), atol=1e-4
+        )
+
+
+def test_prepared_batches_preserve_order_and_detect_length_mismatch() -> None:
+    """后台对齐预取必须按批顺序返回，重分词长度不符要报错喵。"""
+    from scripts.train_projection import _iter_prepared_batches
+
+    class CharTokenizer:
+        """逐字符 tokenizer 替身喵。"""
+
+        def encode(self, text, add_special_tokens=False):
+            assert add_special_tokens is False
+            return [ord(char) for char in text]
+
+        def decode(self, ids):
+            return "".join(chr(int(value)) for value in ids)
+
+    texts = ["ab", "abc", "a"]
+    items = list(
+        _iter_prepared_batches(
+            [[0, 1], [2]],
+            texts,
+            CharTokenizer(),
+            CharTokenizer(),
+            "same_token",
+            {},
+            0,
+            [2, 3, 1],
+        )
+    )
+    assert [item[0] for item in items] == [[0, 1], [2]]
+    assert [tuple(item[3].shape) for item in items] == [(2, 3), (1, 1)]
+    assert [item[2] for item in items] == [[2, 3], [1]]
+    with pytest.raises(ValueError, match="重分词"):
+        list(
+            _iter_prepared_batches(
+                [[1]],
+                texts,
+                CharTokenizer(),
+                CharTokenizer(),
+                "same_token",
+                {},
+                0,
+                [2, 4, 1],
+            )
+        )
+
+
+def test_teacher_prefetch_preserves_order_and_propagates_errors() -> None:
+    """后台预读必须按批顺序返回，并把读取异常抛回主线程喵。"""
+    from scripts.train_projection import _iter_teacher_reads
+
+    calls: list[list[int]] = []
+
+    class FakeCache:
+        """记录读取顺序的教师缓存替身喵。"""
+
+        def read_prompts(self, batch, drop_first=False):
+            assert drop_first is False
+            calls.append(list(batch))
+            if batch == [9]:
+                raise RuntimeError("boom")
+            return np.array([[float(sum(batch))]], dtype=np.float32)
+
+    rows = list(_iter_teacher_reads(FakeCache(), [[1, 2], [3], [4, 5]]))
+    assert [float(row[0, 0]) for row in rows] == [3.0, 3.0, 9.0]
+    assert calls == [[1, 2], [3], [4, 5]]
+
+    with pytest.raises(RuntimeError, match="boom"):
+        list(_iter_teacher_reads(FakeCache(), [[1], [9], [2]]))
+
+
+def test_resolve_model_finds_nested_config_and_rejects_missing_absolute(
+    tmp_path: Path,
+) -> None:
+    """嵌套挂载要唯一找到 config.json，绝对路径缺失必须直接失败喵。"""
+    from scripts.train_projection import _resolve_model
+
+    nested = tmp_path / "gemma" / "Transformers" / "gemma-3-270m" / "2"
+    nested.mkdir(parents=True)
+    (nested / "config.json").write_text("{}", encoding="utf-8")
+    assert _resolve_model(str(tmp_path)) == nested
+    with pytest.raises(FileNotFoundError):
+        _resolve_model(str(tmp_path / "missing"))
+
+
+def test_state_dataset_download_and_upload(tmp_path: Path, monkeypatch) -> None:
+    """断点优先从 Kernel 挂载复制，缺失时退回 kagglehub，并支持上传喵。"""
+    import sys
+
+    from scripts import train_projection as projection
+
+    input_root = tmp_path / "input"
+    mounted = input_root / "state"
+    mounted.mkdir(parents=True)
+    (mounted / "rank-0.json").write_text("{}", encoding="utf-8")
+    (mounted / "rank-0-step-00000002.npz").write_bytes(b"npz")
+    calls: dict[str, object] = {}
+
+    class FakeKagglehub:
+        """记录下载/上传参数的替身喵。"""
+
+        @staticmethod
+        def dataset_download(handle):
+            calls["download"] = handle
+            return str(mounted)
+
+        @staticmethod
+        def dataset_upload(handle, path, version_notes=""):
+            calls["upload"] = (handle, path, version_notes)
+
+    monkeypatch.setitem(sys.modules, "kagglehub", FakeKagglehub)
+
+    state_dir = tmp_path / "state_mounted"
+    projection._download_state_dataset(
+        "alice/state", state_dir, input_root=input_root
+    )
+    assert (state_dir / "rank-0.json").is_file()
+    assert (state_dir / "rank-0-step-00000002.npz").read_bytes() == b"npz"
+    assert "download" not in calls
+
+    calls.clear()
+    projection._download_state_dataset(
+        "alice/state", state_dir, input_root=input_root
+    )
+    assert not calls
+
+    fallback_root = tmp_path / "empty_input"
+    fallback_root.mkdir()
+    fallback_dir = tmp_path / "state_fallback"
+    projection._download_state_dataset(
+        "alice/state", fallback_dir, input_root=fallback_root
+    )
+    assert calls["download"] == "alice/state"
+    assert (fallback_dir / "rank-0.json").is_file()
+
+    projection._upload_state_dataset("alice/state", state_dir, "step 2")
+    assert calls["upload"] == ("alice/state", str(state_dir), "step 2")
+
+
+def test_choose_batch_budget_uses_memory_fraction():
+    """自动 batch 应选不超过显存比例的最大候选喵。"""
+    from scripts.train_projection import choose_batch_budget
+
+    candidates = (32768, 40960, 49152, 57344, 65536)
+    peaks = {
+        32768: 8_000,
+        40960: 9_000,
+        49152: 12_000,
+        57344: None,
+        65536: 14_000,
+    }
+    assert (
+        choose_batch_budget(candidates, peaks, 16_000, 0.85, 32768) == 49152
+    )
+    assert (
+        choose_batch_budget(candidates, peaks, 16_000, 0.5, 32768) == 32768
+    )
+
+
+def test_projection_args_accept_auto_batch() -> None:
+    """命令行必须能开启自动 batch 并设置显存比例喵。"""
+    from scripts.train_projection import _parse_args
+
+    args = _parse_args(
+        ["--auto-batch", "--auto-batch-fraction", "0.8", "--max-batch-tokens", "4096"]
+    )
+    assert args.auto_batch is True
+    assert args.auto_batch_fraction == 0.8
+
+
+def test_projection_args_accept_float16_and_default_padded_cap() -> None:
+    """双卡脚本必须接受 float16，并把 0 补齐上限展开为预算两倍喵。"""
+    from scripts.train_projection import _parse_args
+
+    args = _parse_args(
+        ["--dtype", "float16", "--max-batch-tokens", "4096"]
+    )
+    assert args.dtype == "float16"
+    assert args.max_padded_tokens == 8192
+
+
 def test_reduce_accumulator_matches_local_sum_with_world_size_one() -> None:
     """未启动分布式时归约保持原统计量，供单卡和 CPU 测试共用喵。"""
     from moss_small_encoder.train.projection import reduce_accumulator

@@ -19,7 +19,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from push_train_kernel import (
+    OVERLAY_FILES,
     build_kernel_metadata,
+    collect_source_overlay,
     collect_training_sources,
     current_username,
     discover_owned,
@@ -147,6 +149,28 @@ def test_collect_training_sources_rejects_gap():
         collect_training_sources(AllApi(pages), "alice")
 
 
+def test_collect_training_sources_accepts_explicit_missing_parts():
+    """列表漏掉的分片可由 --extra-dataset 显式补齐喵。"""
+    items = [
+        item
+        for item in _teacher_items("alice")
+        if not item.ref.endswith(("p0005", "p0006"))
+    ]
+    corpus, parts, done = collect_training_sources(
+        AllApi(items),
+        "alice",
+        [
+            "alice/moss-teacher-gpu-v1-p0005",
+            "alice/moss-teacher-gpu-v1-p0006",
+            "alice/other",
+        ],
+    )
+    assert corpus == "alice/moss-corpus"
+    assert len(parts) == 13
+    assert "alice/moss-teacher-gpu-v1-p0005" in parts
+    assert "alice/moss-teacher-gpu-v1-p0006" in parts
+
+
 def test_metadata_mounts_every_source_and_enables_gpu():
     sources = ["alice/moss-corpus", "alice/moss-teacher-gpu-v1-p0001", "alice/moss-teacher-gpu-v1-done"]
     metadata = build_kernel_metadata("alice", sources=sources)
@@ -154,6 +178,107 @@ def test_metadata_mounts_every_source_and_enables_gpu():
     assert metadata["enable_gpu"] is True
     assert metadata["enable_internet"] is True
     assert metadata["id"] == "alice/moss-train-projection"
+
+
+def test_metadata_supports_model_sources_and_cpu_mode():
+    metadata = build_kernel_metadata(
+        "alice",
+        sources=["alice/moss-corpus"],
+        model_sources=["google/gemma-3/Transformers/gemma-3-270m/2"],
+        enable_gpu=False,
+    )
+    assert metadata["model_sources"] == [
+        "google/gemma-3/Transformers/gemma-3-270m/2"
+    ]
+    assert metadata["enable_gpu"] is False
+    assert "machine_shape" not in metadata
+
+
+def test_runner_passes_dtype_and_resolves_mounted_model():
+    runner = render_runner(
+        student="/kaggle/input/gemma-3/Transformers/gemma-3-270m/2",
+        output="/kaggle/working/projection.safetensors",
+        ridge_lambda=10000.0,
+        max_batch_tokens=16384,
+        max_batch_prompts=64,
+        checkpoint_every=100,
+        limit_prompts=8,
+        runtime_packages=["transformers==5.21.0"],
+        dtype="bfloat16",
+        max_padded_tokens=8192,
+    )
+    assert "_resolve_student" in runner
+    assert '"dtype": "bfloat16"' in runner
+    assert '"max_padded_tokens": 8192' in runner
+    assert "torch.cuda.is_available()" in runner
+    assert "transformers=" in runner
+
+
+def test_collect_source_overlay_reads_working_tree_files():
+    """覆盖清单必须包含当前工作区的投影实现喵。"""
+    root = Path(__file__).resolve().parents[2]
+    overlay = collect_source_overlay(root)
+    assert set(overlay) == set(OVERLAY_FILES)
+    assert "def plan_prompt_batches" in overlay[
+        "src/moss_small_encoder/train/alignment.py"
+    ]
+    assert "add_tensor" in overlay["src/moss_small_encoder/train/ridge.py"]
+
+
+def test_runner_embeds_source_overlay():
+    """生成的脚本必须带源码覆盖，而不是只 clone 远程旧代码喵。"""
+    runner = render_runner(
+        student="Qwen/Qwen3.5-0.8B",
+        output="/kaggle/working/projection.safetensors",
+        ridge_lambda=10000.0,
+        max_batch_tokens=16384,
+        max_batch_prompts=64,
+        checkpoint_every=100,
+        limit_prompts=None,
+        runtime_packages=["transformers==5.21.0"],
+        source_overlay={"src/example.py": "print('overlay')\n"},
+    )
+    assert "SOURCE_OVERLAY = " in runner
+    assert "src/example.py" in runner
+    assert "overlay" in runner
+
+
+def test_runner_embeds_state_dataset_args():
+    """跨会话断点参数必须写进 Kernel 脚本喵。"""
+    runner = render_runner(
+        student="Qwen/Qwen3.5-0.8B",
+        output="/kaggle/working/projection.safetensors",
+        ridge_lambda=10000.0,
+        max_batch_tokens=16384,
+        max_batch_prompts=64,
+        checkpoint_every=100,
+        limit_prompts=None,
+        runtime_packages=["transformers==5.21.0", "kagglehub"],
+        state_dataset="alice/moss-projection-state",
+        state_upload_every=2,
+    )
+    assert '"state_dataset": "alice/moss-projection-state"' in runner
+    assert '"state_upload_every": 2' in runner
+    assert "--state-dataset" in runner
+
+
+def test_runner_embeds_auto_batch_args():
+    """自动 batch 开关与显存比例必须写进 Kernel 脚本喵。"""
+    runner = render_runner(
+        student="Qwen/Qwen3.5-0.8B",
+        output="/kaggle/working/projection.safetensors",
+        ridge_lambda=10000.0,
+        max_batch_tokens=32768,
+        max_batch_prompts=64,
+        checkpoint_every=100,
+        limit_prompts=128,
+        runtime_packages=["transformers==5.21.0"],
+        auto_batch=True,
+        auto_batch_fraction=0.8,
+    )
+    assert '"auto_batch": true' in runner
+    assert '"auto_batch_fraction": 0.8' in runner
+    assert "--auto-batch" in runner
 
 
 def test_runner_has_no_account_and_keeps_args():

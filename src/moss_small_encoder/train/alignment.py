@@ -24,10 +24,25 @@ def plan_prompt_batches(
     prompt_indices: Sequence[int] | np.ndarray | None = None,
     max_tokens: int,
     max_prompts: int,
+    max_padded_tokens: int | None = None,
 ) -> list[list[int]]:
-    """保持 prompt 原顺序和完整性，按 token/条数预算切批喵。"""
+    """保持 prompt 原顺序和完整性，按 token/条数预算切批喵。
+
+    输入:
+        lengths: 每条 prompt 的真实 token 数。
+        prompt_indices: 要切批的下标子集；None 表示全部。
+        max_tokens: 每批真实 token 上限。
+        max_prompts: 每批条数上限。
+        max_padded_tokens: 每批补齐后 `条数 × 最长` 的上限；None 表示不限制喵。
+    输出:
+        批列表，批内批间都保持输入顺序。
+    预期:
+        补齐上限用来挡住「一条超长 + 一堆超短」造成的显存爆炸喵。
+    """
     if max_tokens <= 0 or max_prompts <= 0:
         raise ValueError("max_tokens 和 max_prompts 都必须大于 0喵")
+    if max_padded_tokens is not None and max_padded_tokens <= 0:
+        raise ValueError("max_padded_tokens 必须大于 0喵")
     indices = (
         np.arange(len(lengths), dtype=np.int64)
         if prompt_indices is None
@@ -36,6 +51,7 @@ def plan_prompt_batches(
     batches: list[list[int]] = []
     current: list[int] = []
     used = 0
+    longest = 0
     for value in indices:
         index = int(value)
         if not 0 <= index < len(lengths):
@@ -43,15 +59,20 @@ def plan_prompt_batches(
         length = int(lengths[index])
         if length <= 0:
             raise ValueError(f"prompt {index} 的 token 数必须为正喵")
+        padded = (len(current) + 1) * max(longest, length)
         crowded = bool(current) and (
-            used + length > max_tokens or len(current) >= max_prompts
+            used + length > max_tokens
+            or len(current) >= max_prompts
+            or (max_padded_tokens is not None and padded > max_padded_tokens)
         )
         if crowded:
             batches.append(current)
             current = []
             used = 0
+            longest = 0
         current.append(index)
         used += length
+        longest = max(longest, length)
     if current:
         batches.append(current)
     return batches

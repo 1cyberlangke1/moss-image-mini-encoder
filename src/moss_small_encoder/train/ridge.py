@@ -28,6 +28,30 @@ def _device(device: str | None = None) -> torch.device:
     return torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
 
+def _kept_rows(lengths: Iterable[int], drop_first: int) -> np.ndarray | None:
+    """按每段长度剔除前 `drop_first` 行，返回保留行的下标喵。
+
+    输入:
+        lengths: 每段 prompt 的 token 数，总和等于块内行数。
+        drop_first: 每段开头要丢弃的 token 数（attention sink）。
+    输出:
+        保留行的全局下标数组；全部被丢弃时返回 None。
+    预期:
+        调用方自行保证 `sum(lengths)` 与块行数一致喵。
+    """
+    keep: list[np.ndarray] = []
+    offset = 0
+    for length in lengths:
+        length = int(length)
+        start = offset + min(drop_first, length)
+        if start < offset + length:
+            keep.append(np.arange(start, offset + length))
+        offset += length
+    if not keep:
+        return None
+    return np.concatenate(keep) if len(keep) > 1 else keep[0]
+
+
 def get_memory_info() -> tuple[float, float, float]:
     """返回 (进程私有提交_GB, 系统可用内存_GB, 显卡已分配VRAM_GB)。
 
@@ -335,40 +359,75 @@ class RidgeAccumulator:
             return
 
         if clean or self.drop_first == 0:
-            xt = torch.from_numpy(x).to(self.device).float()
-            yt = torch.from_numpy(y).to(self.device).float()
+            rows = None
         else:
             if lengths is None:
                 lengths = [x.shape[0]]
             total = int(np.sum(lengths))
             if total != x.shape[0]:
                 raise ValueError(f"lengths 之和 {total} != 行数 {x.shape[0]}")
-
-            # 去掉每段开头的 sink 行
-            keep = []
-            offset = 0
-            for length in lengths:
-                length = int(length)
-                start = offset + min(self.drop_first, length)
-                if start < offset + length:
-                    keep.append(np.arange(start, offset + length))
-                offset += length
-            if not keep:
+            rows = _kept_rows(lengths, self.drop_first)
+            if rows is None:
                 return
-            rows = np.concatenate(keep) if len(keep) > 1 else keep[0]
 
-            # 上传去 sink 后的行（fp16 → GPU → fp32），GEMM 整块一次
-            xt = (
-                torch.from_numpy(np.ascontiguousarray(x[rows]))
-                .to(self.device)
-                .float()
-            )
-            yt = (
-                torch.from_numpy(np.ascontiguousarray(y[rows]))
-                .to(self.device)
-                .float()
-            )
+        # 上传去 sink 后的行（fp16 → GPU），GEMM 在 _accumulate 里统一转 fp32喵
+        if rows is None:
+            xt = torch.from_numpy(np.ascontiguousarray(x)).to(self.device)
+            yt = torch.from_numpy(np.ascontiguousarray(y)).to(self.device)
+        else:
+            xt = torch.from_numpy(np.ascontiguousarray(x[rows])).to(self.device)
+            yt = torch.from_numpy(np.ascontiguousarray(y[rows])).to(self.device)
+        self._accumulate(xt, yt)
 
+    def add_tensor(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        lengths=None,
+        clean: bool = False,
+    ) -> None:
+        """累加一块已在 GPU 上的特征，避免 CPU 往返喵。
+
+        输入:
+            x/y: `[tokens, d]` 张量，形状逐行对齐，通常来自学生前向与教师缓存。
+            lengths: 每个 prompt 的 token 数（含 token 0），用于剔除 sink。
+            clean: True 表示调用方已剔除 sink，不再切片。
+        输出:
+            无；统计量累加进 `xx/xy/sx/...`。
+        预期:
+            与 `add` 数值一致，但不把特征搬到 CPU 再搬回；GEMM 仍用 fp32 累加喵。
+        """
+        if x.shape[0] != y.shape[0]:
+            raise ValueError(
+                f"x {x.shape[0]} token != y {y.shape[0]} token，必须逐行对齐"
+            )
+        if x.shape[0] == 0:
+            return
+        if x.device != self.device:
+            x = x.to(self.device)
+        if y.device != self.device:
+            y = y.to(self.device)
+
+        if clean or self.drop_first == 0:
+            xt, yt = x, y
+        else:
+            if lengths is None:
+                lengths = [x.shape[0]]
+            total = int(np.sum(lengths))
+            if total != x.shape[0]:
+                raise ValueError(f"lengths 之和 {total} != 行数 {x.shape[0]}")
+            rows = _kept_rows(lengths, self.drop_first)
+            if rows is None:
+                return
+            index = torch.from_numpy(rows).to(self.device)
+            xt = x.index_select(0, index)
+            yt = y.index_select(0, index)
+        self._accumulate(xt, yt)
+
+    def _accumulate(self, xt: torch.Tensor, yt: torch.Tensor) -> None:
+        """把已剔除 sink 的张量累加进统计量，GEMM 用 fp32喵。"""
+        xt = xt.float()
+        yt = yt.float()
         self.xx += (xt.T @ xt).to(torch.float64)
         self.xy += (xt.T @ yt).to(torch.float64)
         # 统计量按块归约：块内 fp32 求和，块结果再进 fp64。

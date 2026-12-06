@@ -162,13 +162,33 @@ def _distributed_context(
 
 
 def _snapshot(source: str) -> Path:
-    """本地目录直接返回，HF ID 解析为 snapshot喵。"""
+    """本地目录直接返回，HF ID 解析为 snapshot喵。
+
+    输入:
+        source: 本地模型目录、Kaggle 挂载路径或 HuggingFace 仓库 ID。
+    输出:
+        含 `config.json` 的本地目录。
+    预期:
+        目录缺 `config.json` 时向下唯一查找；绝对路径不存在直接失败；
+        环境里有 `HF_TOKEN` 时传给 `snapshot_download` 供 gated 模型使用喵。
+    """
     path = Path(source).expanduser()
     if path.is_dir():
-        return path
+        if (path / "config.json").is_file():
+            return path
+        matches = sorted(path.glob("**/config.json"))
+        if len(matches) == 1:
+            return matches[0].parent
+        raise FileNotFoundError(
+            f"{path} 下找到 {len(matches)} 个 config.json，无法确定模型目录喵"
+        )
+    if path.is_absolute():
+        raise FileNotFoundError(f"模型路径不存在：{path}喵")
     from huggingface_hub import snapshot_download
 
-    return Path(snapshot_download(source))
+    return Path(
+        snapshot_download(source, token=os.environ.get("HF_TOKEN") or None)
+    )
 
 
 def _rows(prompts_path: Path, limit: int | None) -> list[dict]:
@@ -267,9 +287,10 @@ def _build_model(args, student: Path, device: torch.device, dtype: torch.dtype):
         from transformers import AutoModel, AutoModelForCausalLM
 
         try:
+            causal = AutoModelForCausalLM.from_pretrained(student, dtype=dtype)
+            text_model = getattr(causal, "model", causal)
+        except (ValueError, TypeError, OSError):
             text_model = AutoModel.from_pretrained(student, dtype=dtype)
-        except (ValueError, TypeError):
-            text_model = AutoModelForCausalLM.from_pretrained(student, dtype=dtype)
         text_model = text_model.to(device)
         for parameter in text_model.parameters():
             parameter.requires_grad_(False)

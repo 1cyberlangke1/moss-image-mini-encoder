@@ -431,6 +431,18 @@ def test_train_lora_all_linear_targets_run_one_step(tmp_path: Path) -> None:
     assert all("vision" not in key.lower() and "visual" not in key.lower() for key in keys)
 
 
+def test_lora_snapshot_finds_nested_config(tmp_path: Path) -> None:
+    """LoRA 学生路径也要能解析嵌套挂载，绝对路径缺失直接失败喵。"""
+    from scripts.train_lora import _snapshot
+
+    nested = tmp_path / "gemma" / "Transformers" / "gemma-3-270m" / "2"
+    nested.mkdir(parents=True)
+    (nested / "config.json").write_text("{}", encoding="utf-8")
+    assert _snapshot(str(tmp_path)) == nested
+    with pytest.raises(FileNotFoundError):
+        _snapshot(str(tmp_path / "missing"))
+
+
 def test_train_lora_defaults_to_bf16_and_rejects_fp16() -> None:
     """生产训练默认 bfloat16，fp16 由参数解析直接拒绝喵。"""
     from scripts.train_lora import _parse_args

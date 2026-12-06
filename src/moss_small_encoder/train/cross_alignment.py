@@ -73,6 +73,44 @@ def _decode_ids(tokenizer: Any, ids: Sequence[int]) -> str:
         return str(tokenizer.decode([int(value) for value in ids], skip_special_tokens=False))
 
 
+def _encode_many(tokenizer: Any, texts: Sequence[str]) -> list[list[int]]:
+    """一次性编码多个片段，缺批量接口时退回逐条编码喵。
+
+    输入:
+        tokenizer: `tokenizers.Tokenizer` 或 HuggingFace 预训练 tokenizer。
+        texts: 待编码的文本片段，保持原顺序。
+    输出:
+        与 `texts` 等长的 id 列表；单个片段编码为空时返回空列表。
+    预期:
+        优先走 `encode_batch`，其次走 `tokenizer(list[str])`，最后逐条 `_encode_ids`。
+        三条路都不加特殊 token，结果与逐条编码一致喵。
+    """
+    if not texts:
+        return []
+    encode_batch = getattr(tokenizer, "encode_batch", None)
+    if callable(encode_batch):
+        try:
+            encodings = encode_batch(list(texts), add_special_tokens=False)
+        except TypeError:
+            encodings = encode_batch(list(texts))
+        rows: list[list[int]] = []
+        for encoded in encodings:
+            values = encoded.ids if hasattr(encoded, "ids") else encoded
+            rows.append([int(value) for value in values])
+        return rows
+    if callable(tokenizer):
+        try:
+            encoded = tokenizer(list(texts), add_special_tokens=False)
+            batch_ids = encoded["input_ids"]
+        except Exception:
+            batch_ids = None
+        if batch_ids is not None:
+            rows = [[int(value) for value in row] for row in batch_ids]
+            if len(rows) == len(texts):
+                return rows
+    return [_encode_ids(tokenizer, text) for text in texts]
+
+
 def _offsets(tokenizer: Any, text: str) -> list[tuple[int, int]]:
     """取得无特殊 token 的字符区间，失败时返回空列表喵。"""
     offsets_method = getattr(tokenizer, "offsets", None)
@@ -128,8 +166,20 @@ def build_alignment(
     donor_tokenizer: Any,
     target_tokenizer: Any,
     mode: str,
+    forced_cache: dict[int, list[int]] | None = None,
 ) -> PromptAlignment:
-    """按指定模式构造学生输入与 teacher 网格映射喵。"""
+    """按指定模式构造学生输入与 teacher 网格映射喵。
+
+    输入:
+        text: 已套模板的提示词。
+        donor/target tokenizer: 学生与教师 tokenizer。
+        mode: `same_token` / `forced_target_seg` / `char_overlap`。
+        forced_cache: 可选的目标 token id → 学生子 token id 缓存，跨 prompt 复用喵。
+    输出:
+        `PromptAlignment`，含 donor ids 与目标网格映射。
+    预期:
+        `forced_target_seg` 传缓存时，重复 token 只编码一次喵。
+    """
     target_ids = _encode_ids(target_tokenizer, text)
     if not target_ids:
         raise ValueError("目标 tokenizer 没有产生 token喵")
@@ -144,7 +194,9 @@ def build_alignment(
             gather_indices=list(range(len(target_ids))),
         )
     if mode == "forced_target_seg":
-        forced = forced_target_encode(text, target_tokenizer, donor_tokenizer)
+        forced = forced_target_encode(
+            text, target_tokenizer, donor_tokenizer, cache=forced_cache
+        )
         return PromptAlignment(
             mode=mode,
             donor_ids=forced.donor_ids,
@@ -192,8 +244,21 @@ def forced_target_encode(
     text: str,
     target_tokenizer: Any,
     donor_tokenizer: Any,
+    cache: dict[int, list[int]] | None = None,
 ) -> ForcedSegmentation:
-    """目标 tokenizer 先切分，再逐片编码 donor，建立精确目标网格喵。"""
+    """目标 tokenizer 先切分，再逐片编码 donor，建立精确目标网格喵。
+
+    输入:
+        text: 原始文本。
+        target_tokenizer: 教师 tokenizer，决定目标 token 网格。
+        donor_tokenizer: 学生 tokenizer，逐片重新编码。
+        cache: 可选的目标 token id → 学生子 token id 缓存；同一 token 只编码一次喵。
+    输出:
+        `ForcedSegmentation`，`target_last_indices` 是每个目标 token 在 donor 序列里的尾下标。
+    预期:
+        无缓存时用一次 `encode_batch` 处理全部分片；有缓存时只编码新 token，
+        拼接结果与逐条编码完全一致喵。
+    """
     if not text:
         raise ValueError("text 不能为空喵")
     target_ids = _encode_ids(target_tokenizer, text)
@@ -202,10 +267,24 @@ def forced_target_encode(
     fallback = _encode_ids(donor_tokenizer, " ") or [0]
     donor_ids: list[int] = []
     target_last_indices: list[int] = []
+    if cache is None:
+        pieces = [_decode_ids(target_tokenizer, [target_id]) for target_id in target_ids]
+        for sub in _encode_many(donor_tokenizer, pieces):
+            donor_ids.extend(sub or fallback)
+            target_last_indices.append(len(donor_ids) - 1)
+        return ForcedSegmentation(donor_ids, target_last_indices, target_ids)
+
+    pending = list(
+        dict.fromkeys(
+            target_id for target_id in target_ids if target_id not in cache
+        )
+    )
+    if pending:
+        pieces = [_decode_ids(target_tokenizer, [target_id]) for target_id in pending]
+        for target_id, sub in zip(pending, _encode_many(donor_tokenizer, pieces)):
+            cache[target_id] = list(sub) if sub else list(fallback)
     for target_id in target_ids:
-        piece = _decode_ids(target_tokenizer, [target_id])
-        donor_sub = _encode_ids(donor_tokenizer, piece) or fallback
-        donor_ids.extend(donor_sub)
+        donor_ids.extend(cache[target_id])
         target_last_indices.append(len(donor_ids) - 1)
     return ForcedSegmentation(donor_ids, target_last_indices, target_ids)
 
@@ -265,7 +344,17 @@ def detect_alignment_mode(
     prompts: Sequence[str],
     forced_mode: str = "auto",
 ) -> str:
-    """从编码一致性和 offsets 能力选择同 token、强切分或字符重叠喵。"""
+    """从编码一致性选择直接 token 对齐，否则强制切分喵。
+
+    输入:
+        donor/target tokenizer: 学生与教师 tokenizer。
+        prompts: 至少一条探针文本。
+        forced_mode: `auto` 或显式 alignment 模式。
+    输出:
+        `same_token` 或 `forced_target_seg`；显式模式原样返回。
+    预期:
+        `auto` 不再选 `char_overlap`，跨 tokenizer 一律走可缓存的强制切分喵。
+    """
     if forced_mode != "auto":
         if forced_mode not in {"same_token", "forced_target_seg", "char_overlap"}:
             raise ValueError(f"未知 alignment mode {forced_mode!r}喵")
@@ -276,9 +365,4 @@ def detect_alignment_mode(
         for text in probe
     ):
         return "same_token"
-    if probe and all(
-        _offsets(donor_tokenizer, text) and _offsets(target_tokenizer, text)
-        for text in probe
-    ):
-        return "char_overlap"
     return "forced_target_seg"

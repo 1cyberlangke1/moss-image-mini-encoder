@@ -86,8 +86,8 @@ def test_resample_hidden_commutes_with_projection() -> None:
     )
 
 
-def test_detect_alignment_chooses_same_token_or_char_overlap() -> None:
-    """相同 ids 使用直接 token 对齐，不同 ids 且可取 offsets 使用字符重叠喵。"""
+def test_detect_alignment_chooses_same_token_or_forced_segmentation() -> None:
+    """相同 ids 使用直接 token 对齐，不同 ids 一律走强制切分喵。"""
     from moss_small_encoder.train.cross_alignment import detect_alignment_mode
 
     assert (
@@ -96,6 +96,12 @@ def test_detect_alignment_chooses_same_token_or_char_overlap() -> None:
     )
     assert (
         detect_alignment_mode(DoubleDonor(), CharacterTarget(), ["abc"], "auto")
+        == "forced_target_seg"
+    )
+    assert (
+        detect_alignment_mode(
+            DoubleDonor(), CharacterTarget(), ["abc"], "char_overlap"
+        )
         == "char_overlap"
     )
 
@@ -119,6 +125,24 @@ def test_build_alignment_and_resample_hidden_for_char_overlap() -> None:
         aligned,
         alignment.overlap_matrix @ hidden,
     )
+
+
+def test_forced_target_encode_cache_matches_uncached() -> None:
+    """带缓存与不带缓存必须给出同一 donor 网格喵。"""
+    from moss_small_encoder.train.cross_alignment import forced_target_encode
+
+    plain = forced_target_encode("abc", CharacterTarget(), DoubleDonor())
+    cache: dict[int, list[int]] = {}
+    first = forced_target_encode(
+        "abc", CharacterTarget(), DoubleDonor(), cache=cache
+    )
+    second = forced_target_encode(
+        "abc", CharacterTarget(), DoubleDonor(), cache=cache
+    )
+    assert set(cache) == {97, 98, 99}
+    for result in (first, second):
+        assert result.donor_ids == plain.donor_ids
+        assert result.target_last_indices == plain.target_last_indices
 
 
 def test_forced_alignment_gathers_last_donor_subtoken() -> None:

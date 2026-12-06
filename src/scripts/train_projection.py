@@ -14,10 +14,12 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import numpy as np
 import torch
@@ -25,7 +27,6 @@ import torch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from moss_small_encoder.encode.encoder import TextEncoder
 from moss_small_encoder.tokenizer import MOSS_TEMPLATE
 from moss_small_encoder.train.alignment import (
     partition_prompt_indices,
@@ -77,14 +78,276 @@ def _find_prompts(input_root: Path) -> Path:
     return matches[0]
 
 
+def _prepare_batch(
+    batch,
+    texts,
+    donor_tokenizer,
+    target_tokenizer,
+    mode: str,
+    forced_cache: dict[int, list[int]],
+    pad_id: int,
+    lengths,
+):
+    """构造一批对齐结果与 CPU 输入张量，供后台线程预取喵。
+
+    输入:
+        batch: prompt 下标列表。
+        texts: 已套模板的全部提示词。
+        donor/target tokenizer: 学生与教师 tokenizer。
+        mode: 对齐模式。
+        forced_cache: 目标 token 到学生子 token 的缓存。
+        pad_id: 学生 tokenizer 的 padding id。
+        lengths: 教师缓存里每条 prompt 的 token 数。
+    输出:
+        `(batch, alignments, expected, input_ids, attention_mask, donor_lengths)`，
+        张量都在 CPU，主线程再搬到 GPU。
+    预期:
+        重分词长度与教师缓存不一致时立即失败喵。
+    """
+    alignments = [
+        build_alignment(
+            texts[index],
+            donor_tokenizer,
+            target_tokenizer,
+            mode,
+            forced_cache=forced_cache,
+        )
+        for index in batch
+    ]
+    expected = [int(lengths[index]) for index in batch]
+    actual = [alignment.target_length for alignment in alignments]
+    if actual != expected:
+        mismatch = next(
+            (index, got, want)
+            for index, got, want in zip(batch, actual, expected)
+            if got != want
+        )
+        raise ValueError(
+            f"prompt {mismatch[0]} 重分词为 {mismatch[1]} token，"
+            f"教师缓存为 {mismatch[2]} token，不能逐 token 对齐喵"
+        )
+    input_ids, attention_mask, donor_lengths = _pad_alignment_ids(
+        alignments, pad_id, torch.device("cpu")
+    )
+    return batch, alignments, expected, input_ids, attention_mask, donor_lengths
+
+
+def _iter_prepared_batches(
+    batches,
+    texts,
+    donor_tokenizer,
+    target_tokenizer,
+    mode: str,
+    forced_cache: dict[int, list[int]],
+    pad_id: int,
+    lengths,
+):
+    """后台提前准备下一批对齐，和当前批的 GPU 计算重叠喵。
+
+    输入与 `_prepare_batch` 相同。
+    输出:
+        逐批产出 `_prepare_batch` 的六元组。
+    预期:
+        后台线程只提前一批；调用方应显式 `close()` 收尾喵。
+    """
+    if not batches:
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            _prepare_batch,
+            batches[0],
+            texts,
+            donor_tokenizer,
+            target_tokenizer,
+            mode,
+            forced_cache,
+            pad_id,
+            lengths,
+        )
+        for index in range(len(batches)):
+            item = future.result()
+            if index + 1 < len(batches):
+                future = pool.submit(
+                    _prepare_batch,
+                    batches[index + 1],
+                    texts,
+                    donor_tokenizer,
+                    target_tokenizer,
+                    mode,
+                    forced_cache,
+                    pad_id,
+                    lengths,
+                )
+            yield item
+
+
+BATCH_CANDIDATES = (32768, 40960, 49152, 57344, 65536)
+
+
+def choose_batch_budget(
+    candidates: Sequence[int],
+    peaks: Mapping[int, int | None],
+    total_bytes: int,
+    fraction: float,
+    fallback: int,
+) -> int:
+    """从显存探针结果里选最大可行预算喵。
+
+    输入:
+        candidates: 候选 token 预算，升序或乱序均可。
+        peaks: `预算 -> 峰值字节`；None 表示 OOM。
+        total_bytes: 单卡总显存。
+        fraction: 允许占用的比例，例如 0.85。
+        fallback: 没有任何候选达标时返回的预算。
+    输出:
+        不超过 `total_bytes * fraction` 的最大候选，否则 fallback喵。
+    """
+    best = int(fallback)
+    for candidate in sorted(candidates):
+        peak = peaks.get(int(candidate))
+        if peak is None:
+            continue
+        if int(peak) <= int(total_bytes * fraction):
+            best = int(candidate)
+    return best
+
+
+def _read_resume_budget(pointer: Path) -> tuple[int, int] | None:
+    """从断点指针读回上次选定的 batch 预算喵。"""
+    try:
+        payload = json.loads(Path(pointer).read_text(encoding="utf-8"))
+        identity = payload.get("identity") or {}
+        batch_tokens = identity.get("max_batch_tokens")
+        padded = identity.get("max_padded_tokens")
+        if isinstance(batch_tokens, int) and isinstance(padded, int):
+            return batch_tokens, padded
+    except (OSError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _probe_batch_budget(
+    student,
+    taps: tuple[int, ...],
+    lengths,
+    local_indices,
+    args: argparse.Namespace,
+    device: torch.device,
+    pad_id: int,
+    texts: Sequence[str],
+    donor_tokenizer,
+    target_tokenizer,
+    alignment_mode: str,
+    d_out: int,
+) -> tuple[int, dict[int, int | None]]:
+    """用真实第一批形状探测最大可行 batch 预算喵。
+
+    输入:
+        student: 已加载的学生编码器。
+        taps/lengths/local_indices: 与训练相同的抽头、长度和分片。
+        args: 含 `max_batch_prompts` 与 `auto_batch_fraction`。
+        device: 当前 rank 的 CUDA 设备。
+        pad_id/texts/tokenizers/alignment_mode: 用于构造真实对齐。
+        d_out: 教师维度。
+    输出:
+        `(选定预算, 预算->峰值字节)`；OOM 的候选记为 None。
+    预期:
+        只做前向与一次假 Ridge 累加，不写任何断点；
+        结束后释放探针张量并清空显存缓存喵。
+    """
+    total_bytes = int(torch.cuda.get_device_properties(device).total_memory)
+    peaks: dict[int, int | None] = {}
+    cache: dict[int, list[int]] = {}
+    for candidate in BATCH_CANDIDATES:
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+        try:
+            plan = plan_prompt_batches(
+                lengths,
+                prompt_indices=local_indices,
+                max_tokens=candidate,
+                max_prompts=args.max_batch_prompts,
+                max_padded_tokens=2 * candidate,
+            )
+            if not plan:
+                continue
+            prepared = _prepare_batch(
+                plan[0],
+                texts,
+                donor_tokenizer,
+                target_tokenizer,
+                alignment_mode,
+                cache,
+                pad_id,
+                lengths,
+            )
+            _, alignments, expected, ids_cpu, mask_cpu, donor_lengths = prepared
+            ids = ids_cpu.to(device)
+            mask = mask_cpu.to(device)
+            with torch.inference_mode():
+                hidden = student.hidden(ids, mask, taps)
+                aligned = _align_batch(hidden, alignments, donor_lengths)
+            dummy = RidgeAccumulator(
+                int(aligned.shape[1]), int(d_out), drop_first=1, device=device
+            )
+            teacher = torch.randn(
+                int(aligned.shape[0]),
+                int(d_out),
+                device=device,
+                dtype=torch.float32,
+            )
+            dummy.add_tensor(aligned, teacher, lengths=expected)
+            peaks[candidate] = int(torch.cuda.max_memory_allocated(device))
+            del dummy, teacher, aligned, hidden, ids, mask
+        except RuntimeError as error:
+            if "out of memory" not in str(error).lower():
+                raise
+            peaks[candidate] = None
+            torch.cuda.empty_cache()
+    chosen = choose_batch_budget(
+        BATCH_CANDIDATES,
+        peaks,
+        total_bytes,
+        float(getattr(args, "auto_batch_fraction", 0.85)),
+        args.max_batch_tokens,
+    )
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        flag = torch.tensor([chosen], device=device, dtype=torch.int64)
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
+        chosen = int(flag.item())
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(device)
+    return chosen, peaks
+
+
 def _resolve_model(source: str) -> Path | str:
-    """本地目录直接使用，HF ID 只解析到 snapshot 目录喵。"""
+    """本地目录直接使用，HF ID 只解析到 snapshot 目录喵。
+
+    输入:
+        source: 本地模型目录、Kaggle 挂载路径或 HuggingFace 仓库 ID。
+    输出:
+        含 `config.json` 的本地目录或已下载的 snapshot 路径。
+    预期:
+        目录缺 `config.json` 时向下唯一查找；绝对路径不存在直接失败，
+        环境里有 `HF_TOKEN` 时传给 `snapshot_download` 供 gated 模型使用喵。
+    """
     path = Path(source).expanduser()
     if path.is_dir():
-        return path
+        if (path / "config.json").is_file():
+            return path
+        matches = sorted(path.glob("**/config.json"))
+        if len(matches) == 1:
+            return matches[0].parent
+        raise FileNotFoundError(
+            f"{path} 下找到 {len(matches)} 个 config.json，无法确定模型目录喵"
+        )
+    if path.is_absolute():
+        raise FileNotFoundError(f"模型路径不存在：{path}喵")
     from huggingface_hub import snapshot_download
 
-    return snapshot_download(source)
+    return snapshot_download(source, token=os.environ.get("HF_TOKEN") or None)
 
 
 class QwenStudent:
@@ -92,34 +355,36 @@ class QwenStudent:
 
     def __init__(self, source: Path, device: torch.device, dtype: torch.dtype) -> None:
         """加载完整或量化 Qwen3.5 文本主干喵。"""
+        from moss_small_encoder.encode.encoder import TextEncoder
+
         self.encoder = TextEncoder(source, device=device, dtype=dtype)
 
     def hidden(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, taps: tuple[int, ...]):
-        """返回按 taps 顺序拼接的 `[B,T,K*H]` 特征喵。"""
+        """返回按 taps 顺序拼接的 `[B,T,K*H]` 特征，保持模型 dtype 喵。"""
         states = self.encoder.encode(input_ids, attention_mask, taps=taps)
-        return torch.cat([states[tap].float() for tap in taps], dim=-1)
+        return torch.cat([states[tap] for tap in taps], dim=-1)
 
 
 class AutoStudent:
-    """通用 HuggingFace 模型的学生前向，要求 token 边界与教师一致喵。"""
+    """通用 HuggingFace 因果 LM 的文本主干前向喵。"""
 
     def __init__(self, source: Path, device: torch.device, dtype: torch.dtype) -> None:
         """用 AutoModel 加载不含语言模型头的主干喵。"""
-        from transformers import AutoModel
+        from transformers import AutoModel, AutoModelForCausalLM
 
         try:
-            self.model = AutoModel.from_pretrained(source, dtype=dtype).to(device).eval()
-        except (ValueError, TypeError):
-            from transformers import AutoModelForCausalLM
-
-            self.model = AutoModelForCausalLM.from_pretrained(
-                source, dtype=dtype
-            ).to(device).eval()
+            model = AutoModelForCausalLM.from_pretrained(source, dtype=dtype)
+        except (ValueError, TypeError, OSError):
+            model = AutoModel.from_pretrained(source, dtype=dtype)
+        backbone = getattr(model, "model", None)
+        if backbone is None:
+            backbone = getattr(model, "transformer", model)
+        self.model = backbone.to(device).eval()
         for parameter in self.model.parameters():
             parameter.requires_grad_(False)
 
     def hidden(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, taps: tuple[int, ...]):
-        """执行一次前向并拼接所选 hidden_states 下标喵。"""
+        """执行一次前向并拼接所选 hidden_states 下标，保持模型 dtype 喵。"""
         output = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -129,7 +394,60 @@ class AutoStudent:
         states = output.hidden_states
         if states is None:
             raise RuntimeError("AutoModel 没有返回 hidden_states喵")
-        return torch.cat([states[tap].float() for tap in taps], dim=-1)
+        return torch.cat([states[tap] for tap in taps], dim=-1)
+
+
+def _align_batch(
+    hidden: torch.Tensor,
+    alignments,
+    donor_lengths: Sequence[int],
+) -> torch.Tensor:
+    """把一批学生隐状态对齐到教师 token 网格，结果留在原设备喵。
+
+    输入:
+        hidden: `[B,T_donor,d]` 学生隐状态。
+        alignments: 每条的 `PromptAlignment`。
+        donor_lengths: 每条真实学生 token 数，用来切掉右 padding。
+    输出:
+        `[sum(T_target), d]` 对齐后的学生特征，dtype 与设备同 `hidden`。
+    预期:
+        每条只取真实 token，gather 或重采样后按批顺序拼接喵。
+    """
+    rows = [
+        align_hidden_sequence(hidden[row, : int(donor_lengths[row])], alignment)
+        for row, alignment in enumerate(alignments)
+    ]
+    if not rows:
+        return hidden.new_zeros((0, int(hidden.shape[-1])))
+    return torch.cat(rows, dim=0)
+
+
+def _iter_teacher_reads(cache, batches, drop_first: bool = False):
+    """按批顺序预读教师特征，让磁盘读取与上一批计算重叠喵。
+
+    输入:
+        cache: 提供 `read_prompts(batch, drop_first)` 的教师缓存。
+        batches: 已切好的批列表。
+        drop_first: 是否丢弃每条 prompt 的 token 0。
+    输出:
+        逐批产出 `[tokens, d_out]` float32 numpy 数组。
+    预期:
+        后台线程只提前一批读取；调用方应显式 `close()`，
+        确保退出时后台读取已经收尾，不会碰到已关闭的分片文件喵。
+    """
+    if not batches:
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(cache.read_prompts, batches[0], drop_first)
+        for index in range(len(batches)):
+            rows = future.result()
+            if index + 1 < len(batches):
+                future = pool.submit(
+                    cache.read_prompts, batches[index + 1], drop_first
+                )
+            yield rows
 
 
 def _pad_alignment_ids(
@@ -178,7 +496,7 @@ def _projection_state_identity(
     预期只有全部字段一致时，才允许恢复已有的 Ridge 统计量。
     """
     return {
-        "version": 2,
+        "version": 3,
         "corpus_fingerprint": corpus_fingerprint,
         "student": str(args.student),
         "tokenizer_file": (
@@ -198,6 +516,7 @@ def _projection_state_identity(
         "limit_prompts": args.limit_prompts,
         "max_batch_tokens": args.max_batch_tokens,
         "max_batch_prompts": args.max_batch_prompts,
+        "max_padded_tokens": args.max_padded_tokens,
     }
 
 
@@ -274,6 +593,75 @@ def _save_projection_state(
             old.unlink()
 
 
+def _download_state_dataset(
+    handle: str,
+    state_dir: Path,
+    input_root: Path = Path("/kaggle/input"),
+) -> None:
+    """把上次会话的断点复制到可写目录喵。
+
+    输入:
+        handle: `owner/slug`，状态数据集引用。
+        state_dir: 本会话可写的断点目录。
+        input_root: Kaggle 挂载根，测试时可传临时目录。
+    输出:
+        无；有挂载时从 `/kaggle/input/<slug>` 复制，否则退回 kagglehub 下载。
+    预期:
+        本地已有 `rank-0.json` 时跳过；数据集里没有断点时复制空目录，
+        训练从头开始喵。
+    """
+    state_dir = Path(state_dir)
+    if (state_dir / "rank-0.json").is_file():
+        print(f"[projection] 本地已有断点，跳过下载 {handle}喵", flush=True)
+        return
+    slug = handle.split("/", 1)[-1]
+    mounted = Path(input_root) / slug
+    if mounted.is_dir():
+        source = mounted
+        source_kind = "挂载"
+    else:
+        import kagglehub
+
+        source = Path(kagglehub.dataset_download(handle))
+        source_kind = "kagglehub"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for item in source.rglob("*"):
+        if not item.is_file():
+            continue
+        target = state_dir / item.relative_to(source)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(item, target)
+        copied += 1
+    print(
+        f"[projection] 从 {handle}（{source_kind}）恢复断点："
+        f"{copied} 个文件 -> {state_dir}喵",
+        flush=True,
+    )
+
+
+def _upload_state_dataset(handle: str, state_dir: Path, note: str) -> None:
+    """把当前断点目录上传成 Kaggle Dataset 新版本喵。
+
+    输入:
+        handle: `owner/slug`。
+        state_dir: 含 `rank-0.json` 与最新 `.npz` 的目录。
+        note: 版本说明，例如 `step 400`。
+    输出:
+        无；数据集新增一个版本。
+    预期:
+        只在单 rank 断点上调用，避免多 rank 同时写同一数据集喵。
+    """
+    import kagglehub
+
+    kagglehub.dataset_upload(
+        handle,
+        str(Path(state_dir)),
+        version_notes=note,
+    )
+    print(f"[projection] 断点已上传 {handle}：{note}喵", flush=True)
+
+
 def _is_qwen35(source: Path) -> bool:
     """从 config.json 判断是否可直接使用项目的 Qwen3.5 TextEncoder喵。"""
     config_path = source / "config.json"
@@ -311,9 +699,31 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         default=10000.0,
         help="固定 Ridge 正则强度，默认 10000，可手动覆盖喵",
     )
-    parser.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
+    parser.add_argument(
+        "--dtype",
+        choices=("bfloat16", "float16", "float32"),
+        default="bfloat16",
+        help="学生前向精度，默认 bfloat16；float16 只在显式指定时启用喵",
+    )
     parser.add_argument("--max-batch-tokens", type=int, default=16384)
     parser.add_argument("--max-batch-prompts", type=int, default=64)
+    parser.add_argument(
+        "--max-padded-tokens",
+        type=int,
+        default=0,
+        help="每批补齐后 token 上限；0 表示 max-batch-tokens 的 2 倍喵",
+    )
+    parser.add_argument(
+        "--auto-batch",
+        action="store_true",
+        help="启动时用真实第一批探测最大可行 batch 预算喵",
+    )
+    parser.add_argument(
+        "--auto-batch-fraction",
+        type=float,
+        default=0.85,
+        help="自动 batch 允许占用的显存比例喵",
+    )
     parser.add_argument(
         "--checkpoint-every",
         type=int,
@@ -325,6 +735,17 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         type=Path,
         help="断点目录，默认是输出文件旁的 <输出名>.checkpoint喵",
     )
+    parser.add_argument(
+        "--state-dataset",
+        default="",
+        help="跨会话断点的 Kaggle Dataset（owner/slug），空表示不上传喵",
+    )
+    parser.add_argument(
+        "--state-upload-every",
+        type=int,
+        default=2,
+        help="每几次 checkpoint 上传一次断点；0 表示只在结束时上传喵",
+    )
     parser.add_argument("--limit-prompts", type=int)
     parser.add_argument(
         "--output", type=Path, default=Path("output/projection.safetensors")
@@ -335,6 +756,16 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         parser.error("--ridge-lambda 必须非负喵")
     if args.checkpoint_every < 0:
         parser.error("--checkpoint-every 必须非负喵")
+    if args.max_padded_tokens < 0:
+        parser.error("--max-padded-tokens 必须非负喵")
+    if args.state_upload_every < 0:
+        parser.error("--state-upload-every 必须非负喵")
+    if args.state_dataset and "/" not in args.state_dataset:
+        parser.error("--state-dataset 必须是 owner/slug喵")
+    if not 0 < args.auto_batch_fraction <= 1:
+        parser.error("--auto-batch-fraction 必须在 (0, 1] 内喵")
+    if args.max_padded_tokens == 0:
+        args.max_padded_tokens = 2 * args.max_batch_tokens
     return args
 
 
@@ -372,20 +803,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.limit_prompts is not None:
         rows = rows[: args.limit_prompts]
     taps = resolve_taps(args.taps, num_layers)
-    dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float32
+    dtype = {
+        "bfloat16": torch.bfloat16,
+        "float16": torch.float16,
+        "float32": torch.float32,
+    }[args.dtype]
 
     with TeacherShardCache.open(args.input_root, prompts_path) as cache:
         if args.limit_prompts is not None:
             if args.limit_prompts > cache.n_prompts:
                 raise ValueError("--limit-prompts 超过教师缓存 prompt 数喵")
         lengths = cache.lengths[: len(rows)]
+        if rank == 0:
+            print(
+                f"[projection] teacher n_prompts={cache.n_prompts} "
+                f"n_tokens={cache.n_tokens} d_out={cache.d_out}喵",
+                flush=True,
+            )
         local_indices = partition_prompt_indices(len(rows), rank, world_size)
-        batches = plan_prompt_batches(
-            lengths,
-            prompt_indices=local_indices,
-            max_tokens=args.max_batch_tokens,
-            max_prompts=args.max_batch_prompts,
-        )
         target_tokenizer = load_target_tokenizer(args.target_tokenizer_file)
         donor_tokenizer = load_donor_tokenizer(
             model_path,
@@ -403,19 +838,88 @@ def main(argv: Sequence[str] | None = None) -> int:
         donor_pad_id = tokenizer_pad_id(donor_tokenizer)
         if rank == 0:
             print(
-                f"[projection] alignment={alignment_mode} taps={taps}喵",
+                f"[projection] alignment={alignment_mode} taps={taps} "
+                f"dtype={args.dtype} 补齐上限={args.max_padded_tokens} "
+                f"threads={torch.get_num_threads()}喵",
                 flush=True,
             )
+        state_dir = (
+            args.state_dir
+            or args.output.with_name(f"{args.output.stem}.checkpoint")
+        )
+        if args.state_dataset:
+            if world_size > 1:
+                raise ValueError("--state-dataset 目前只支持 world_size=1喵")
+            if rank == 0:
+                print(
+                    f"[projection] 跨会话断点数据集={args.state_dataset}喵",
+                    flush=True,
+                )
+            _download_state_dataset(args.state_dataset, state_dir)
+        probe_student = None
+        if args.auto_batch:
+            pointer = state_dir / "rank-0.json"
+            resumed = _read_resume_budget(pointer) if pointer.is_file() else None
+            if resumed is not None:
+                args.max_batch_tokens, args.max_padded_tokens = resumed
+                if rank == 0:
+                    print(
+                        f"[projection] auto-batch 沿用断点预算 "
+                        f"{args.max_batch_tokens}喵",
+                        flush=True,
+                    )
+            else:
+                probe_student = (
+                    QwenStudent(model_path, device, dtype)
+                    if _is_qwen35(model_path)
+                    else AutoStudent(model_path, device, dtype)
+                )
+                chosen, peaks = _probe_batch_budget(
+                    probe_student,
+                    taps,
+                    lengths,
+                    local_indices,
+                    args,
+                    device,
+                    donor_pad_id,
+                    wrapped_texts,
+                    donor_tokenizer,
+                    target_tokenizer,
+                    alignment_mode,
+                    int(cache.d_out),
+                )
+                args.max_batch_tokens = int(chosen)
+                args.max_padded_tokens = 2 * int(chosen)
+                if rank == 0:
+                    for candidate in BATCH_CANDIDATES:
+                        peak = peaks.get(candidate)
+                        label = (
+                            "OOM"
+                            if peak is None
+                            else f"{peak / (1024**3):.2f}GiB"
+                        )
+                        print(
+                            f"[projection] auto-batch {candidate}: {label}喵",
+                            flush=True,
+                        )
+                    print(
+                        f"[projection] auto-batch 选定 "
+                        f"{args.max_batch_tokens}喵",
+                        flush=True,
+                    )
+        batches = plan_prompt_batches(
+            lengths,
+            prompt_indices=local_indices,
+            max_tokens=args.max_batch_tokens,
+            max_prompts=args.max_batch_prompts,
+            max_padded_tokens=args.max_padded_tokens,
+        )
         state_identity = _projection_state_identity(
             cache.corpus_fingerprint,
             args,
             taps=taps,
             alignment=alignment_mode,
             world_size=world_size,
-        )
-        state_dir = (
-            args.state_dir
-            or args.output.with_name(f"{args.output.stem}.checkpoint")
         )
         if args.checkpoint_every > 0:
             accumulator, completed_batches = _load_projection_state(
@@ -438,8 +942,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 flush=True,
             )
 
-        student = None
-        if completed_batches < len(batches):
+        student = probe_student
+        if student is None and completed_batches < len(batches):
             student = (
                 QwenStudent(model_path, device, dtype)
                 if _is_qwen35(model_path)
@@ -448,49 +952,65 @@ def main(argv: Sequence[str] | None = None) -> int:
         total_train_tokens = int(
             np.maximum(lengths[local_indices] - 1, 0).sum()
         )
-        for batch_index, batch in enumerate(batches, 1):
-            if batch_index <= completed_batches:
-                continue
-            alignments = [
-                build_alignment(
-                    wrapped_texts[index],
-                    donor_tokenizer,
-                    target_tokenizer,
-                    alignment_mode,
-                )
-                for index in batch
-            ]
-            expected = [int(lengths[index]) for index in batch]
-            actual = [alignment.target_length for alignment in alignments]
-            if actual != expected:
-                mismatch = next(
-                    (index, got, want)
-                    for index, got, want in zip(batch, actual, expected)
-                    if got != want
-                )
-                raise ValueError(
-                    f"prompt {mismatch[0]} 重分词为 {mismatch[1]} token，"
-                    f"教师缓存为 {mismatch[2]} token，不能逐 token 对齐喵"
-                )
-            input_ids, attention_mask, donor_lengths = _pad_alignment_ids(
-                alignments, donor_pad_id, device
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats(device)
+        pending_batches = batches[completed_batches:]
+        report_every = 20 if len(pending_batches) >= 100 else 1
+        forced_cache: dict[int, list[int]] = {}
+        teacher_reader = _iter_teacher_reads(
+            cache, batches[completed_batches:], drop_first=False
+        )
+        prepared = _iter_prepared_batches(
+            batches[completed_batches:],
+            wrapped_texts,
+            donor_tokenizer,
+            target_tokenizer,
+            alignment_mode,
+            forced_cache,
+            donor_pad_id,
+            lengths,
+        )
+        started = time.perf_counter()
+        processed_tokens = 0
+        last_state_upload = -1
+        print(
+            f"[projection] rank{rank}/{world_size} 开跑："
+            f"{len(pending_batches)} 批，{total_train_tokens:,} token，"
+            f"device={device}喵",
+            flush=True,
+        )
+        for batch_index, item in enumerate(prepared, completed_batches + 1):
+            (
+                batch,
+                alignments,
+                expected,
+                input_ids_cpu,
+                attention_mask_cpu,
+                donor_lengths,
+            ) = item
+            print(
+                f"[projection] rank{rank} 批 {batch_index}/{len(batches)} 开始："
+                f"input={tuple(input_ids_cpu.shape)} 条数={len(batch)}喵",
+                flush=True,
             )
+            input_ids = input_ids_cpu.to(device)
+            attention_mask = attention_mask_cpu.to(device)
             with torch.inference_mode():
                 hidden = student.hidden(input_ids, attention_mask, taps)
-            aligned_rows = [
-                align_hidden_sequence(
-                    hidden[row, :donor_lengths[row]].float(),
-                    alignment,
-                ).to(torch.float32).cpu().numpy()
-                for row, alignment in enumerate(alignments)
-            ]
-            x = np.concatenate(aligned_rows, axis=0)
-            y = cache.read_prompts(batch, drop_first=False)
+                aligned = _align_batch(hidden, alignments, donor_lengths)
+            y = next(teacher_reader)
+            teacher = torch.from_numpy(y).to(device=device, dtype=torch.float32)
+            del y
             if accumulator is None:
                 accumulator = RidgeAccumulator(
-                    x.shape[1], y.shape[1], drop_first=1, device=device
+                    int(aligned.shape[1]),
+                    int(teacher.shape[1]),
+                    drop_first=1,
+                    device=device,
                 )
-            accumulator.add(x, y, lengths=expected)
+            before = accumulator.n
+            accumulator.add_tensor(aligned, teacher, lengths=expected)
+            processed_tokens += accumulator.n - before
             if (
                 args.checkpoint_every > 0
                 and batch_index % args.checkpoint_every == 0
@@ -502,12 +1022,44 @@ def main(argv: Sequence[str] | None = None) -> int:
                     accumulator,
                     state_identity,
                 )
-            if rank == 0 and batch_index % 20 == 0:
+                if (
+                    args.state_dataset
+                    and rank == 0
+                    and args.state_upload_every > 0
+                    and batch_index % args.state_upload_every == 0
+                ):
+                    _upload_state_dataset(
+                        args.state_dataset,
+                        state_dir,
+                        f"step {batch_index}",
+                    )
+                    last_state_upload = batch_index
+            if rank == 0 and batch_index % report_every == 0:
+                elapsed = time.perf_counter() - started
+                rate = processed_tokens / elapsed if elapsed > 0 else 0.0
+                util = ""
+                if torch.cuda.is_available():
+                    try:
+                        util = f" util={torch.cuda.utilization(device)}%"
+                    except Exception:
+                        util = ""
+                    peak = torch.cuda.max_memory_allocated(device) / (1024**3)
+                    util += f" peak={peak:.2f}GiB"
                 print(
                     f"[projection] rank0 批 {batch_index}/{len(batches)} "
-                    f"{accumulator.n:,}/{total_train_tokens:,} token喵",
+                    f"{accumulator.n:,}/{total_train_tokens:,} token "
+                    f"{rate:,.0f} tok/s{util}喵",
                     flush=True,
                 )
+        teacher_reader.close()
+        prepared.close()
+        if rank == 0 and processed_tokens:
+            elapsed = time.perf_counter() - started
+            print(
+                f"[projection] 本 rank 结束：{processed_tokens:,} token / "
+                f"{elapsed:.1f} s = {processed_tokens / elapsed:,.0f} tok/s喵",
+                flush=True,
+            )
         if (
             args.checkpoint_every > 0
             and len(batches) > completed_batches
@@ -519,6 +1071,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 len(batches),
                 accumulator,
                 state_identity,
+            )
+        if (
+            args.state_dataset
+            and rank == 0
+            and processed_tokens
+            and last_state_upload != len(batches)
+        ):
+            _upload_state_dataset(
+                args.state_dataset,
+                state_dir,
+                f"final {len(batches)}",
             )
         if accumulator is None:
             raise RuntimeError(f"rank {rank} 没有可训练 prompt喵")
@@ -540,6 +1103,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "n_train_tokens": int(accumulator.n),
                 "ridge_lambda": args.ridge_lambda,
                 "student": str(args.student),
+                "dtype": args.dtype,
+                "max_padded_tokens": args.max_padded_tokens,
                 "source_layer": "multi_tap_concat",
                 "target_layer": "last_normalized",
                 "world_size": world_size,
