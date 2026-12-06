@@ -52,14 +52,15 @@ from moss_small_encoder.train.taps import config_layer_count, resolve_taps
 
 
 def _distributed_context() -> tuple[int, int, int, torch.device]:
-    """初始化 NCCL 或 Gloo，并返回 rank、world、local_rank 与设备喵。"""
+    """初始化 Gloo，并返回 rank、world、local_rank 与设备喵。"""
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     has_cuda = torch.cuda.device_count() > 0
     if world_size > 1:
-        backend = "nccl" if has_cuda else "gloo"
-        torch.distributed.init_process_group(backend)
+        # 唯一一次集合通信是收尾时的 CPU 统计量求和，用 gloo 就够；
+        # 这样缩尾阶段不初始化 NCCL，也不让 GPU 驱动参与通信喵。
+        torch.distributed.init_process_group("gloo")
     if has_cuda:
         torch.cuda.set_device(local_rank)
         device = torch.device("cuda", local_rank)

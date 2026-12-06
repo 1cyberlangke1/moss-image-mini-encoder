@@ -8,18 +8,25 @@ from .ridge import RidgeAccumulator, RidgeSolution
 
 
 def reduce_accumulator(accumulator: RidgeAccumulator) -> RidgeAccumulator:
-    """把各 rank 的充分统计量做一次 SUM all-reduce喵。"""
+    """在 CPU 上把各 rank 的充分统计量做一次 SUM all-reduce喵。
+
+    输入:
+        accumulator: 本 rank 已累加的统计量，张量可能在 GPU 上。
+    输出:
+        统计量已完成跨 rank 求和并留在 CPU；后续求解与写盘都在 CPU 完成。
+    预期:
+        集合通信只走 gloo 和主机内存，不初始化 NCCL，
+        GPU 驱动不参与收尾通信喵。
+    """
     if not torch.distributed.is_available() or not torch.distributed.is_initialized():
         return accumulator
     for name in ("xx", "xy", "sx", "sy", "sx2", "sy2"):
         tensor = getattr(accumulator, name)
         if tensor is not None:
-            torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.SUM)
-    count = torch.tensor(
-        float(accumulator.n),
-        dtype=torch.float64,
-        device=accumulator.xx.device if accumulator.xx is not None else accumulator.sx.device,
-    )
+            host = tensor.detach().to("cpu")
+            torch.distributed.all_reduce(host, op=torch.distributed.ReduceOp.SUM)
+            setattr(accumulator, name, host)
+    count = torch.tensor(float(accumulator.n), dtype=torch.float64)
     torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.SUM)
     accumulator.n = int(count.item())
     return accumulator
