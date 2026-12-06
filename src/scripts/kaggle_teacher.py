@@ -653,51 +653,63 @@ def write_shard(
     sink_sum = np.zeros(HIDDEN_SIZE, dtype=np.float64)
     written = 0
     started = time.time()
+    # GPU 后端一次前向喂多个块，流水线才有多批可错开；TPU 仍逐块喂喵。
+    # 输入: spec.backend 与 PIPELINE_WINDOW喵。
+    # 输出: 每个窗口一次 encode，返回行数等于窗口内全部行数喵。
+    # 预期: 窗口内各块的隐状态按原顺序切回来，写盘顺序与逐块调用完全一致喵。
+    chunk_window = PIPELINE_WINDOW if spec.backend == "gpu" else 1
     try:
         with raw_path.open("wb") as raw:
-            for chunk_rows, chunk_ids in chunks:
-                features = encode(chunk_ids)
-                if len(features) != len(chunk_rows):
+            for window_start in range(0, len(chunks), chunk_window):
+                window = chunks[window_start : window_start + chunk_window]
+                window_rows = [row for chunk_rows, _ in window for row in chunk_rows]
+                window_ids = [ids for _, chunk_ids in window for ids in chunk_ids]
+                features = encode(window_ids)
+                if len(features) != len(window_rows):
                     raise RuntimeError(
-                        f"教师返回 {len(features)} 行，输入 {len(chunk_rows)} 行喵"
+                        f"教师返回 {len(features)} 行，输入 {len(window_rows)} 行喵"
                     )
-                expected_tokens = sum(row.n_tokens for row in chunk_rows)
-                hidden_parts: list[np.ndarray] = []
-                for feature, row in zip(features, chunk_rows):
-                    hidden = np.asarray(feature.hidden)
-                    sink = np.asarray(feature.sink)
-                    if hidden.shape != (row.n_tokens, HIDDEN_SIZE):
-                        raise RuntimeError(
-                            f"{row.prompt_id} 特征形状 {hidden.shape}，"
-                            f"预期 {(row.n_tokens, HIDDEN_SIZE)}喵"
-                        )
-                    if sink.shape != (HIDDEN_SIZE,):
-                        raise RuntimeError(
-                            f"{row.prompt_id} sink 形状 {sink.shape}，预期 {(HIDDEN_SIZE,)}喵"
-                        )
-                    if hidden.dtype == np.uint16:
-                        bits = hidden
-                        invalid = bool(
-                            np.any(
-                                (bits & np.uint16(0x7F80)) == np.uint16(0x7F80)
+                cursor = 0
+                for chunk_rows, _ in window:
+                    chunk_features = features[cursor : cursor + len(chunk_rows)]
+                    cursor += len(chunk_rows)
+                    expected_tokens = sum(row.n_tokens for row in chunk_rows)
+                    hidden_parts: list[np.ndarray] = []
+                    for feature, row in zip(chunk_features, chunk_rows):
+                        hidden = np.asarray(feature.hidden)
+                        sink = np.asarray(feature.sink)
+                        if hidden.shape != (row.n_tokens, HIDDEN_SIZE):
+                            raise RuntimeError(
+                                f"{row.prompt_id} 特征形状 {hidden.shape}，"
+                                f"预期 {(row.n_tokens, HIDDEN_SIZE)}喵"
                             )
-                        )
-                    else:
-                        if not np.isfinite(hidden).all():
+                        if sink.shape != (HIDDEN_SIZE,):
+                            raise RuntimeError(
+                                f"{row.prompt_id} sink 形状 {sink.shape}，预期 {(HIDDEN_SIZE,)}喵"
+                            )
+                        if hidden.dtype == np.uint16:
+                            bits = hidden
+                            invalid = bool(
+                                np.any(
+                                    (bits & np.uint16(0x7F80)) == np.uint16(0x7F80)
+                                )
+                            )
+                        else:
+                            if not np.isfinite(hidden).all():
+                                raise RuntimeError(f"{row.prompt_id} 特征含 NaN 或 Inf喵")
+                            bits = bfloat16_bits(hidden)
+                            invalid = False
+                        if invalid or not np.isfinite(sink).all():
                             raise RuntimeError(f"{row.prompt_id} 特征含 NaN 或 Inf喵")
-                        bits = bfloat16_bits(hidden)
-                        invalid = False
-                    if invalid or not np.isfinite(sink).all():
-                        raise RuntimeError(f"{row.prompt_id} 特征含 NaN 或 Inf喵")
-                    hidden_parts.append(bits)
-                    sink_sum += np.asarray(sink, dtype=np.float64)
-                block = np.concatenate(hidden_parts, axis=0)
-                if block.shape[0] != expected_tokens:
-                    raise RuntimeError(
-                        f"前向块有 {block.shape[0]} token，预期 {expected_tokens}喵"
-                    )
-                block.tofile(raw)
-                written += block.shape[0]
+                        hidden_parts.append(bits)
+                        sink_sum += np.asarray(sink, dtype=np.float64)
+                    block = np.concatenate(hidden_parts, axis=0)
+                    if block.shape[0] != expected_tokens:
+                        raise RuntimeError(
+                            f"前向块有 {block.shape[0]} token，预期 {expected_tokens}喵"
+                        )
+                    block.tofile(raw)
+                    written += block.shape[0]
         if written != shard.tokens:
             raise RuntimeError(f"分片写到 {written} token，预期 {shard.tokens}喵")
         np.save(staging / "sink_sum.npy", sink_sum, allow_pickle=False)
@@ -1461,7 +1473,18 @@ def create_transformers_gpu_encoder(
         with torch.inference_mode():
             for start in range(0, len(prepared), PIPELINE_WINDOW):
                 window = prepared[start : start + PIPELINE_WINDOW]
+                window_started = time.monotonic()
                 states = run_pipeline(window, stage0, stage1)
+                torch.cuda.synchronize()
+                window_seconds = max(time.monotonic() - window_started, 1e-6)
+                window_slots = sum(int(item[0].numel()) for item in window)
+                print(
+                    f"[teacher] 窗口 {start // PIPELINE_WINDOW}："
+                    f"{len(window)} 批 / {window_slots:,} 槽位 / "
+                    f"{window_seconds:.1f} 秒 / "
+                    f"{window_slots / window_seconds:.1f} token/s喵",
+                    flush=True,
+                )
                 for group, state in zip(groups[start : start + len(window)], states):
                     if state.dtype == torch.float16:
                         raise RuntimeError("教师前向返回了 FP16 hidden，拒绝继续喵")
@@ -2750,7 +2773,12 @@ OVERLAP_GATE_BATCHES = 12
 PIPELINE_WINDOW = 8
 
 
-def overlap_gate_kernel_metadata(account: str, runtime_cache: str, model_cache: str) -> dict:
+def overlap_gate_kernel_metadata(
+    account: str,
+    runtime_cache: str,
+    model_cache: str,
+    corpus: str,
+) -> dict:
     """返回重叠测速 Kernel 的元数据喵。"""
     return {
         "id": f"{account}/moss-overlap-gate",
@@ -2762,7 +2790,7 @@ def overlap_gate_kernel_metadata(account: str, runtime_cache: str, model_cache: 
         "enable_gpu": True,
         "enable_internet": False,
         "machine_shape": GPU_ACCELERATOR,
-        "dataset_sources": [runtime_cache],
+        "dataset_sources": [runtime_cache, corpus],
         "competition_sources": [],
         "kernel_sources": [],
         "model_sources": [model_cache],
@@ -2797,14 +2825,69 @@ def _overlap_helpers():
         )
 
 
-def _overlap_gate(model_path: Path) -> int:
+def _overlap_gate_real(model_path: Path, corpus_dir: Path) -> int:
+    """用真实语料块比较窗口 8 与窗口 32 的教师吞吐喵。
+
+    输入: 挂载的模型目录、挂载的语料目录喵。
+    输出: 退出码；结果以 ``REAL_GATE_RESULT=`` 单行 JSON 打印喵。
+    预期: 同一组 16 个真实块各跑一遍，只改窗口大小，其余完全一致喵。
+    """
+    import torch
+    from tokenizers import Tokenizer
+
+    global PIPELINE_WINDOW
+
+    texts: list[str] = []
+    with (corpus_dir / "prompts.jsonl").open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if len(texts) >= 400:
+                break
+            payload = json.loads(line)
+            text = payload.get("text") or payload.get("prompt")
+            if text:
+                texts.append(text)
+    tokenizer = Tokenizer.from_file(str(model_path / "tokenizer.json"))
+    encoded = [tokenizer.encode(text).ids[:MAX_TEXT_TOKENS] for text in texts]
+    encoded = [ids for ids in encoded if ids]
+    rows = [Row(str(index), "", len(ids)) for index, ids in enumerate(encoded)]
+    chunks = _iter_token_chunks(rows, encoded, DEFAULT_GPU_BATCH_TOKENS)[:16]
+    ids = [seq for _, chunk in chunks for seq in chunk]
+    tokens = sum(len(seq) for seq in ids)
+    print(
+        f"[teacher] 真语料门禁：{len(chunks)} 块 / {tokens:,} token喵",
+        flush=True,
+    )
+    encode = create_transformers_gpu_encoder(
+        max(len(seq) for seq in ids), model_path, DEFAULT_GPU_BATCH_TOKENS
+    )
+    result: dict[str, float] = {}
+    with torch.inference_mode():
+        for window in (8, 32):
+            PIPELINE_WINDOW = window
+            torch.cuda.synchronize()
+            started = time.monotonic()
+            encode(ids)
+            torch.cuda.synchronize()
+            seconds = max(time.monotonic() - started, 1e-6)
+            result[str(window)] = tokens / seconds
+            print(
+                f"[teacher] 窗口 {window}：{seconds:.1f} 秒 / "
+                f"{tokens / seconds:.1f} token/s喵",
+                flush=True,
+            )
+    print("REAL_GATE_RESULT=" + json.dumps(result, ensure_ascii=False), flush=True)
+    return 0
+
+
+def _overlap_gate(model_path: Path, corpus_dir: Path | None = None) -> int:
     """比较「一次只算一批」与「两段流水」的吞吐喵。
 
-    输入: 挂载好的教师模型目录喵。
+    输入: 挂载好的教师模型目录，可选真实语料目录喵。
     输出: 进程退出码；结果以 ``OVERLAP_GATE_RESULT=`` 单行 JSON 打印喵。
-    预期: 两条路径跑同一组微批，流水路径不插入跨批同步；报告两个 token/s、
-          加速比与逐元素最大绝对误差喵。
+    预期: 有真实语料时改走真实块对照，没有时才退回合成等长数据喵。
     """
+    if corpus_dir is not None:
+        return _overlap_gate_real(model_path, corpus_dir)
     import time
 
     import torch
@@ -2859,6 +2942,25 @@ def _overlap_gate(model_path: Path) -> int:
         torch.cuda.synchronize()
         piped_seconds = time.monotonic() - started
 
+    windows = (4, 6)
+    window_tokens_per_second: dict[str, float] = {
+        "12": tokens * len(batches) / max(piped_seconds, 1e-6)
+    }
+    for window_size in windows:
+        with torch.inference_mode():
+            started = time.monotonic()
+            for start in range(0, len(batches), window_size):
+                run_pipeline(batches[start : start + window_size], stage0, stage1)
+            torch.cuda.synchronize()
+        window_tokens_per_second[str(window_size)] = tokens * len(batches) / max(
+            time.monotonic() - started, 1e-6
+        )
+    print(
+        "WINDOW_SWEEP_RESULT="
+        + json.dumps(window_tokens_per_second, ensure_ascii=False),
+        flush=True,
+    )
+
     max_abs = max(
         float((piped.float().cpu() - serial).abs().max())
         for piped, serial in zip(piped_outputs, serial_outputs)
@@ -2896,7 +2998,11 @@ def runtime_main() -> int:
         print("[teacher] GPU runtime import 开始喵", flush=True)
         _gpu_runtime_fingerprint()
         print("[teacher] GPU runtime import 完成喵", flush=True)
-        return _overlap_gate(gate_model_path)
+        corpus_ref = str(config.get("corpus") or "")
+        gate_corpus = (
+            mounted_dataset(Path("/kaggle/input"), corpus_ref) if corpus_ref else None
+        )
+        return _overlap_gate(gate_model_path, gate_corpus)
     if config.get("batch_gate"):
         gate_root = Path("/kaggle/input")
         if os.environ.get("MOSS_TEACHER_GPU_RUNTIME") != "1":
@@ -3309,10 +3415,16 @@ def launch(args: argparse.Namespace) -> int:
             "GPU 运行时缓存",
         )
         model_cache = require_owned_model(api, account)
-        metadata = overlap_gate_kernel_metadata(account, runtime_cache, model_cache)
+        gate_corpus = args.corpus or f"{account}/moss-corpus"
+        if "/" not in gate_corpus:
+            gate_corpus = f"{account}/{gate_corpus}"
+        metadata = overlap_gate_kernel_metadata(
+            account, runtime_cache, model_cache, gate_corpus
+        )
         runtime_config = {
             "account": account,
             "overlap_gate": True,
+            "corpus": gate_corpus,
             "runtime_cache": runtime_cache,
             "model_cache": model_cache,
         }
@@ -3530,7 +3642,15 @@ def launch(args: argparse.Namespace) -> int:
         "shard_stride": spec.shard_stride,
         "shard_offset": spec.shard_offset,
     }
-    timeout = min(int(args.session_hours * 3600), 9 * 3600)
+    # 平台硬上限：GPU 12 小时、TPU 9 小时喵。
+    # 输入: spec.backend 已定；输出: 推送给 Kaggle 的最大运行秒数喵。
+    # 预期: 超过平台上限会被平台在边界处直接杀掉，因此这里按后端分别取上限喵。
+    platform_limit_hours = (
+        KAGGLE_GPU_SESSION_HOURS
+        if spec.backend == "gpu"
+        else KAGGLE_TPU_SESSION_HOURS
+    )
+    timeout = min(int(args.session_hours * 3600), int(platform_limit_hours * 3600))
     with tempfile.TemporaryDirectory(prefix="moss-teacher-kernel-") as temporary:
         stage = Path(temporary)
         stage_kernel(stage, Path(__file__).resolve(), metadata, runtime_config)
