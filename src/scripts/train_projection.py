@@ -215,6 +215,27 @@ def choose_batch_budget(
     return best
 
 
+def _min_across_ranks(value: int) -> int:
+    """跨 rank 取最小 batch 预算，集合通信张量固定放在 CPU 喵。
+
+    输入:
+        value: 本 rank 由显存探针选出的 token 预算。
+    输出:
+        所有 rank 的最小预算；未初始化分布式时原样返回。
+    预期:
+        进程组后端是 gloo，只接受 CPU 张量；
+        这里不把张量建到 CUDA 上，避免探针末尾抛设备不支持喵。
+    """
+    if (
+        not torch.distributed.is_available()
+        or not torch.distributed.is_initialized()
+    ):
+        return int(value)
+    flag = torch.tensor([int(value)], dtype=torch.int64)
+    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
+    return int(flag.item())
+
+
 def _read_resume_budget(pointer: Path) -> tuple[int, int] | None:
     """从断点指针读回上次选定的 batch 预算喵。"""
     try:
@@ -314,10 +335,7 @@ def _probe_batch_budget(
         float(getattr(args, "auto_batch_fraction", 0.85)),
         args.max_batch_tokens,
     )
-    if torch.distributed.is_available() and torch.distributed.is_initialized():
-        flag = torch.tensor([chosen], device=device, dtype=torch.int64)
-        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
-        chosen = int(flag.item())
+    chosen = _min_across_ranks(chosen)
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(device)
     return chosen, peaks
@@ -793,6 +811,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return subprocess.run(command).returncode
 
     rank, world_size, _, device = _distributed_context()
+    print(
+        f"[projection] rank{rank}/{world_size} 启动："
+        f"device={device} pid={os.getpid()}喵",
+        flush=True,
+    )
     model_source = _resolve_model(args.student)
     model_path = Path(model_source) if isinstance(model_source, Path) else Path(model_source)
     model_config = json.loads(
@@ -815,12 +838,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.limit_prompts > cache.n_prompts:
                 raise ValueError("--limit-prompts 超过教师缓存 prompt 数喵")
         lengths = cache.lengths[: len(rows)]
-        if rank == 0:
-            print(
-                f"[projection] teacher n_prompts={cache.n_prompts} "
-                f"n_tokens={cache.n_tokens} d_out={cache.d_out}喵",
-                flush=True,
-            )
+        print(
+            f"[projection] rank{rank}/{world_size} teacher "
+            f"n_prompts={cache.n_prompts} "
+            f"n_tokens={cache.n_tokens} d_out={cache.d_out}喵",
+            flush=True,
+        )
         local_indices = partition_prompt_indices(len(rows), rank, world_size)
         target_tokenizer = load_target_tokenizer(args.target_tokenizer_file)
         donor_tokenizer = load_donor_tokenizer(
@@ -837,13 +860,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.alignment,
         )
         donor_pad_id = tokenizer_pad_id(donor_tokenizer)
-        if rank == 0:
-            print(
-                f"[projection] alignment={alignment_mode} taps={taps} "
-                f"dtype={args.dtype} 补齐上限={args.max_padded_tokens} "
-                f"threads={torch.get_num_threads()}喵",
-                flush=True,
-            )
+        print(
+            f"[projection] rank{rank}/{world_size} alignment={alignment_mode} "
+            f"taps={taps} dtype={args.dtype} "
+            f"补齐上限={args.max_padded_tokens} "
+            f"threads={torch.get_num_threads()}喵",
+            flush=True,
+        )
         state_dir = (
             args.state_dir
             or args.output.with_name(f"{args.output.stem}.checkpoint")
@@ -851,11 +874,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.state_dataset:
             if world_size > 1:
                 raise ValueError("--state-dataset 目前只支持 world_size=1喵")
-            if rank == 0:
-                print(
-                    f"[projection] 跨会话断点数据集={args.state_dataset}喵",
-                    flush=True,
-                )
+            print(
+                f"[projection] rank{rank}/{world_size} "
+                f"跨会话断点数据集={args.state_dataset}喵",
+                flush=True,
+            )
             _download_state_dataset(args.state_dataset, state_dir)
         probe_student = None
         if args.auto_batch:
@@ -863,12 +886,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             resumed = _read_resume_budget(pointer) if pointer.is_file() else None
             if resumed is not None:
                 args.max_batch_tokens, args.max_padded_tokens = resumed
-                if rank == 0:
-                    print(
-                        f"[projection] auto-batch 沿用断点预算 "
-                        f"{args.max_batch_tokens}喵",
-                        flush=True,
-                    )
+                print(
+                    f"[projection] rank{rank}/{world_size} "
+                    f"auto-batch 沿用断点预算 "
+                    f"{args.max_batch_tokens}喵",
+                    flush=True,
+                )
             else:
                 probe_student = (
                     QwenStudent(model_path, device, dtype)
@@ -891,23 +914,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 args.max_batch_tokens = int(chosen)
                 args.max_padded_tokens = 2 * int(chosen)
-                if rank == 0:
-                    for candidate in BATCH_CANDIDATES:
-                        peak = peaks.get(candidate)
-                        label = (
-                            "OOM"
-                            if peak is None
-                            else f"{peak / (1024**3):.2f}GiB"
-                        )
-                        print(
-                            f"[projection] auto-batch {candidate}: {label}喵",
-                            flush=True,
-                        )
+                for candidate in BATCH_CANDIDATES:
+                    peak = peaks.get(candidate)
+                    label = (
+                        "OOM"
+                        if peak is None
+                        else f"{peak / (1024**3):.2f}GiB"
+                    )
                     print(
-                        f"[projection] auto-batch 选定 "
-                        f"{args.max_batch_tokens}喵",
+                        f"[projection] rank{rank}/{world_size} "
+                        f"auto-batch {candidate}: {label}喵",
                         flush=True,
                     )
+                print(
+                    f"[projection] rank{rank}/{world_size} auto-batch 选定 "
+                    f"{args.max_batch_tokens}喵",
+                    flush=True,
+                )
         batches = plan_prompt_batches(
             lengths,
             prompt_indices=local_indices,
@@ -936,10 +959,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"rank {rank} 的断点游标 {completed_batches} "
                 f"超过当前批数 {len(batches)}喵"
             )
-        if completed_batches and rank == 0:
+        if completed_batches:
             print(
-                f"[projection] 从 rank 断点恢复，已完成批次 "
-                f"{completed_batches}/{len(batches)}喵",
+                f"[projection] rank{rank}/{world_size} 从 rank 断点恢复，"
+                f"已完成批次 {completed_batches}/{len(batches)}喵",
                 flush=True,
             )
 
@@ -953,7 +976,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         total_train_tokens = int(
             np.maximum(lengths[local_indices] - 1, 0).sum()
         )
-        if torch.cuda.is_available():
+        if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         pending_batches = batches[completed_batches:]
         report_every = 20 if len(pending_batches) >= 100 else 1
@@ -1035,11 +1058,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"step {batch_index}",
                     )
                     last_state_upload = batch_index
-            if rank == 0 and batch_index % report_every == 0:
+            if batch_index % report_every == 0:
                 elapsed = time.perf_counter() - started
                 rate = processed_tokens / elapsed if elapsed > 0 else 0.0
                 util = ""
-                if torch.cuda.is_available():
+                if device.type == "cuda":
                     try:
                         util = f" util={torch.cuda.utilization(device)}%"
                     except Exception:
@@ -1047,17 +1070,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     peak = torch.cuda.max_memory_allocated(device) / (1024**3)
                     util += f" peak={peak:.2f}GiB"
                 print(
-                    f"[projection] rank0 批 {batch_index}/{len(batches)} "
-                    f"{accumulator.n:,}/{total_train_tokens:,} token "
+                    f"[projection] rank{rank}/{world_size} 批 "
+                    f"{batch_index}/{len(batches)} "
+                    f"本 rank {accumulator.n:,}/{total_train_tokens:,} token "
                     f"{rate:,.0f} tok/s{util}喵",
                     flush=True,
                 )
         teacher_reader.close()
         prepared.close()
-        if rank == 0 and processed_tokens:
+        if processed_tokens:
             elapsed = time.perf_counter() - started
             print(
-                f"[projection] 本 rank 结束：{processed_tokens:,} token / "
+                f"[projection] rank{rank}/{world_size} 本 rank 结束："
+                f"{processed_tokens:,} token / "
                 f"{elapsed:.1f} s = {processed_tokens / elapsed:,.0f} tok/s喵",
                 flush=True,
             )
@@ -1088,7 +1113,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise RuntimeError(f"rank {rank} 没有可训练 prompt喵")
         if student is not None:
             del student
-        if torch.cuda.is_available():
+        if device.type == "cuda":
             torch.cuda.empty_cache()
         accumulator = reduce_accumulator(accumulator)
         if rank == 0:

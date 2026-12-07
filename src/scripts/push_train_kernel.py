@@ -118,7 +118,18 @@ def main() -> int:
     """安装依赖、clone 仓库并调用闭式投影拟合喵。"""
     _run([sys.executable, "-m", "pip", "install", "-q", *RUNTIME_PACKAGES])
     if not (REPO_DIR / "src" / "scripts" / "train_projection.py").is_file():
-        _run(["git", "clone", "--depth", "1", REPO_URL, str(REPO_DIR)])
+        _run(
+            [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                "--branch",
+                "dev",
+                REPO_URL,
+                str(REPO_DIR),
+            ]
+        )
     for relative, content in SOURCE_OVERLAY.items():
         target = REPO_DIR / relative
         target.parent.mkdir(parents=True, exist_ok=True)

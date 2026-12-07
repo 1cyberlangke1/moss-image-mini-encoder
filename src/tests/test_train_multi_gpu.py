@@ -437,6 +437,31 @@ def test_choose_batch_budget_uses_memory_fraction():
     )
 
 
+def test_auto_batch_min_reduction_uses_cpu_tensor(monkeypatch) -> None:
+    """gloo 只收 CPU 张量，跨 rank 预算归约必须在主机内存完成喵。"""
+    from scripts import train_projection as projection
+
+    seen: dict[str, object] = {}
+
+    def fake_all_reduce(tensor, op=None):
+        """记录归约张量的设备与初值，并模拟另一 rank 给出更小预算喵。"""
+        seen["device"] = tensor.device.type
+        seen["value"] = int(tensor.item())
+        seen["op"] = op
+        tensor.fill_(30000)
+
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+
+    assert projection._min_across_ranks(40960) == 30000
+    assert seen == {
+        "device": "cpu",
+        "value": 40960,
+        "op": torch.distributed.ReduceOp.MIN,
+    }
+
+
 def test_projection_args_accept_auto_batch() -> None:
     """命令行必须能开启自动 batch 并设置显存比例喵。"""
     from scripts.train_projection import _parse_args

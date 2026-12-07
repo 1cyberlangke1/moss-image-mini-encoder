@@ -1051,6 +1051,11 @@ def test_train_projection_cpu_two_rank_ddp_reduces_all_prompts(
     ]
     result = _run_cpu_training_process(script, args, workers=2)
     assert result.returncode == 0
+    rank1_lines = [line for line in result.stdout.splitlines() if "rank1/2" in line]
+    assert any("启动" in line for line in rank1_lines)
+    assert any("开跑" in line for line in rank1_lines)
+    assert any("tok/s" in line for line in rank1_lines)
+    assert any("本 rank 结束" in line for line in rank1_lines)
     with safe_open(str(output), framework="pt", device="cpu") as handle:
         metadata = handle.metadata() or {}
         assert tuple(handle.get_tensor("weight").shape) == (32, 4096)
