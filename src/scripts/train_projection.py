@@ -197,6 +197,22 @@ def _iter_prepared_batches(
 
 BATCH_CANDIDATES = (32768, 40960, 49152, 57344, 65536)
 
+ATTENTION_SPAN = 1024
+
+
+def attention_token_budget(max_padded_tokens: int) -> int:
+    """把补齐预算换算成注意力预算喵。
+
+    输入:
+        max_padded_tokens: 每批 `条数 × 最长` 的上限。
+    输出:
+        `条数 × 最长²` 的上限，等于 `max_padded_tokens × ATTENTION_SPAN`。
+    预期:
+        注意力矩阵随序列长度平方膨胀，只钳 `条数 × 最长` 挡不住显存爆炸，
+        这里等价于要求「平均每条 prompt 不超过 ATTENTION_SPAN 那么长」喵。
+    """
+    return max(1, int(max_padded_tokens)) * ATTENTION_SPAN
+
 
 def choose_batch_budget(
     candidates: Sequence[int],
@@ -303,6 +319,7 @@ def _probe_batch_budget(
                 max_tokens=candidate,
                 max_prompts=args.max_batch_prompts,
                 max_padded_tokens=2 * candidate,
+                max_attention_tokens=attention_token_budget(2 * candidate),
             )
             if not plan:
                 continue
@@ -943,6 +960,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"[projection] rank{rank}/{world_size} alignment={alignment_mode} "
             f"taps={taps} dtype={args.dtype} "
             f"补齐上限={args.max_padded_tokens} "
+            f"注意力上限={attention_token_budget(args.max_padded_tokens)} "
             f"threads={torch.get_num_threads()}喵",
             flush=True,
         )
@@ -1014,6 +1032,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_tokens=args.max_batch_tokens,
             max_prompts=args.max_batch_prompts,
             max_padded_tokens=args.max_padded_tokens,
+            max_attention_tokens=attention_token_budget(args.max_padded_tokens),
         )
         state_identity = _projection_state_identity(
             cache.corpus_fingerprint,
