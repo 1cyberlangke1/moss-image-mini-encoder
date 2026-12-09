@@ -149,6 +149,7 @@ MossCLIPLoader(clip_name, type="moss_image", adapter)
 - [ComfyUI-ClipProj](https://github.com/nicolab28/ComfyUI-ClipProj) — 投影层训练与特征处理参考
 - [moss-image-smaller-encoder](https://github.com/bakapotatolord/moss-image-smaller-encoder) — 适配器结构与命名规范参考
 - [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) — MOSS 扩散模型与布局提示词规范
+- [ComfyUI-H3-Text-Encoders](https://github.com/alisson-anjos/ComfyUI-H3-Text-Encoders) — 文本编码器 LoRA 与功能 loss 的训练方法参考
 - Qwen3.5 — 基础语言模型：[0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) / [2B](https://huggingface.co/Qwen/Qwen3.5-2B) / [4B](https://huggingface.co/Qwen/Qwen3.5-4B) / [9B](https://huggingface.co/Qwen/Qwen3.5-9B)
 - [Gemma 3 270M](https://huggingface.co/google/gemma-3-270m) — LoRA 与投影联合训练档的基座模型
 
