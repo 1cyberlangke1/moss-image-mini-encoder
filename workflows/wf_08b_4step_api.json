@@ -1,0 +1,118 @@
+{
+  "prompt": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "moss_image_sft_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "2": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "flux2-vae_small.safetensors"
+      }
+    },
+    "3": {
+      "class_type": "MossCLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3.5_08b_bf16.safetensors",
+        "type": "moss_image",
+        "adapter": "gemma3-270m-lora_linear.safetensors",
+        "device": "default",
+        "lora": "none",
+        "student": "D:\\Git_Repository\\moss-image-mini-encoder\\models\\gemma-3-270m-lora",
+        "grid_tokenizer": "D:\\Git_Repository\\moss-image-mini-encoder\\models\\qwen3.5-0.8b\\tokenizer.json"
+      }
+    },
+    "4": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "蔚蓝档案的鬼方カヨコ蹲在巷子里喂流浪猫",
+        "clip": [
+          "3",
+          0
+        ]
+      }
+    },
+    "5": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "",
+        "clip": [
+          "3",
+          0
+        ]
+      }
+    },
+    "6": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "model": [
+          "1",
+          0
+        ],
+        "lora_name": "MOSS\\turbo\\MOSS-Image-SFT-4-steps.safetensors",
+        "strength_model": 1.0
+      }
+    },
+    "7": {
+      "class_type": "EmptyFlux2LatentImage",
+      "inputs": {
+        "width": 1024,
+        "height": 1024,
+        "batch_size": 1
+      }
+    },
+    "8": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": [
+          "6",
+          0
+        ],
+        "seed": 42,
+        "steps": 4,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "sgm_uniform",
+        "positive": [
+          "4",
+          0
+        ],
+        "negative": [
+          "5",
+          0
+        ],
+        "latent_image": [
+          "7",
+          0
+        ],
+        "denoise": 1.0
+      }
+    },
+    "9": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "8",
+          0
+        ],
+        "vae": [
+          "2",
+          0
+        ]
+      }
+    },
+    "10": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": [
+          "9",
+          0
+        ],
+        "filename_prefix": "moss-lora-gemma"
+      }
+    }
+  }
+}
