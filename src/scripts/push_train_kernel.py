@@ -106,7 +106,7 @@ def _print_env() -> None:
             f"gpu{{index}} {{props.name}} cap{{props.major}}.{{props.minor}} "
             f"{{props.total_memory / 2**30:.2f}}GiB", flush=True,
         )
-    for module in ("transformers", "tokenizers", "safetensors", "tbf16"):
+    for module in ("transformers", "tokenizers", "safetensors"):
         try:
             print(module, __import__(module).__version__, flush=True)
         except Exception:

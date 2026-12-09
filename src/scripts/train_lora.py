@@ -100,12 +100,6 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=0)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
-    # 仅用于速度/可用性对拍；关闭时训练路径与之前逐字一致喵
-    parser.add_argument(
-        "--tbf16",
-        action="store_true",
-        help="在 Turing 上用 fp16 张量核跑 bf16 语义（turing-bf16）喵",
-    )
     parser.add_argument(
         "--batch-tokens",
         type=int,
@@ -629,12 +623,6 @@ def _build_model(args, student: Path, device: torch.device, dtype: torch.dtype):
         projection,
         taps,
     )
-    if getattr(args, "tbf16", False):
-        import tbf16 as tbf16_module
-
-        # 必须在 DDP 包装之前转换：convert 会替换 nn.Linear 与 SDPA 的调用路径喵
-        tbf16_module.convert(model, train=True)
-        print("[lora] tbf16.convert(train=True) 完成喵", flush=True)
     return model, projection_meta, taps
 
 

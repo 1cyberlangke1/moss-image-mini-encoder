@@ -53,7 +53,6 @@ SOURCE_OVERLAY = {source_overlay!r}
 RUNTIME_PACKAGES = json.loads({runtime_packages!r})
 TRAIN_ARGS = json.loads({train_args!r})
 CPU_WORLD_SIZE = {cpu_world_size!r}
-TBF16 = {tbf16!r}
 PROJECTION = {projection!r}
 D_IN = {d_in!r}
 D_OUT = {d_out!r}
@@ -86,7 +85,7 @@ def _print_env() -> None:
             f"gpu{{index}} {{props.name}} cap{{props.major}}.{{props.minor}} "
             f"{{props.total_memory / 2**30:.2f}}GiB", flush=True,
         )
-    for module in ("transformers", "peft", "tokenizers", "safetensors", "tbf16"):
+    for module in ("transformers", "peft", "tokenizers", "safetensors"):
         try:
             print(module, __import__(module).__version__, flush=True)
         except Exception:
@@ -148,10 +147,6 @@ def main() -> int:
     """装依赖、clone、覆盖源码、跑断点单测、跑小样喵。"""
     _print_env()
     _run([sys.executable, "-m", "pip", "install", "-q", *RUNTIME_PACKAGES])
-    if TBF16:
-        # GPU 镜像自带 CUDA 13 toolkit 与 CUDA_HOME，首次调用时 JIT 编译 sm_75 kernel喵
-        _run([sys.executable, "-m", "pip", "install", "-q", "turing-bf16"])
-        print("[lora] turing-bf16 已安装喵", flush=True)
     # Kaggle 镜像自带 torchao 0.10，peft 检测到低于 0.16 会直接抛错；卸掉即走未安装分支喵
     subprocess.run(
         [sys.executable, "-m", "pip", "uninstall", "-y", "-q", "torchao"],
@@ -254,11 +249,6 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--save-every", type=int, default=100)
     parser.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
-    parser.add_argument(
-        "--tbf16",
-        action="store_true",
-        help="开启 turing-bf16 对拍路径喵",
-    )
     parser.add_argument("--cpu-world-size", type=int, default=1, help="CPU 用 torchrun 起几个进程喵")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
@@ -284,8 +274,6 @@ def _train_args(args: argparse.Namespace) -> list[str]:
     # 只有指定了正数才截断语料，否则交给训练脚本走全量喵
     if args.limit is not None and args.limit > 0:
         argv.extend(["--limit-prompts", str(args.limit), "--limit-from", args.limit_from])
-    if args.tbf16:
-        argv.append("--tbf16")
     if args.cpu_smoke:
         argv.append("--allow-cpu-smoke")
     return argv
@@ -319,7 +307,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         taps=args.taps,
         projection=args.projection,
         cpu_world_size=args.cpu_world_size,
-        tbf16=bool(args.tbf16),
     )
     metadata = {
         "id": f"{account}/{args.kernel_slug}",
