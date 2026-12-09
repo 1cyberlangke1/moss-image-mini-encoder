@@ -150,9 +150,12 @@ MossCLIPLoader(clip_name, type="moss_image", adapter)
 - [moss-image-smaller-encoder](https://github.com/bakapotatolord/moss-image-smaller-encoder) — 适配器结构与命名规范参考
 - [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) — MOSS 扩散模型与布局提示词规范
 - Qwen3.5 — 基础语言模型：[0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) / [2B](https://huggingface.co/Qwen/Qwen3.5-2B) / [4B](https://huggingface.co/Qwen/Qwen3.5-4B) / [9B](https://huggingface.co/Qwen/Qwen3.5-9B)
+- [Gemma 3 270M](https://huggingface.co/google/gemma-3-270m) — LoRA 与投影联合训练档的基座模型
 
 ---
 
 ## 许可证
 
-本项目代码与适配器权重遵循 [Apache License 2.0](LICENSE) 许可协议。第三方组件声明请参阅 [NOTICE](NOTICE)。
+本项目代码与适配器权重遵循 [Apache License 2.0](LICENSE) 许可协议。
+`gemma3-270m/merged` 下的合并模型继承基座模型许可，即 [Gemma Terms of Use](https://ai.google.dev/gemma/terms)。
+第三方组件声明请参阅 [NOTICE](NOTICE)。
