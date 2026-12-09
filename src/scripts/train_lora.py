@@ -18,6 +18,7 @@ import json
 import math
 import subprocess
 import sys
+import time
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Sequence
@@ -29,11 +30,9 @@ from safetensors.torch import save_file
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from moss_small_encoder.encode.encoder import TextEncoder
 from moss_small_encoder.tokenizer import MOSS_TEMPLATE
 from moss_small_encoder.train.alignment import (
     pair_prompt_indices,
-    partition_prompt_indices,
     plan_prompt_batches,
 )
 from moss_small_encoder.train.cross_alignment import (
@@ -55,6 +54,10 @@ from moss_small_encoder.train.lora import (
     trainable_state_dict,
 )
 from moss_small_encoder.train.plot import plot_training_loss
+from moss_small_encoder.train.kaggle_state import (
+    download_state_dataset,
+    upload_state_dataset,
+)
 from moss_small_encoder.train.sharded import TeacherShardCache
 from moss_small_encoder.train.taps import config_layer_count, resolve_taps
 
@@ -97,6 +100,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=0)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
+    # 仅用于速度/可用性对拍；关闭时训练路径与之前逐字一致喵
+    parser.add_argument(
+        "--tbf16",
+        action="store_true",
+        help="在 Turing 上用 fp16 张量核跑 bf16 语义（turing-bf16）喵",
+    )
     parser.add_argument(
         "--batch-tokens",
         type=int,
@@ -116,6 +125,35 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--save-every", type=int, default=50)
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--limit-prompts", type=int)
+    parser.add_argument(
+        "--limit-from",
+        choices=("head", "tail"),
+        default="head",
+        help="配合 --limit-prompts；tail 取最短样本，CPU 试水用喵",
+    )
+    parser.add_argument(
+        "--max-padded-tokens",
+        type=int,
+        default=16384,
+        help="每批补齐后 条数×最长 的上限，挡住长短混批爆炸喵",
+    )
+    parser.add_argument(
+        "--state-dataset",
+        default=None,
+        help="跨会话断点数据集 owner/slug；不给则只写本地喵",
+    )
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=None,
+        help="本会话可写的断点目录；默认放在输出目录下的 state/ 喵",
+    )
+    parser.add_argument(
+        "--state-upload-every",
+        type=int,
+        default=1,
+        help="每几次本地断点上传一次数据集喵",
+    )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--allow-cpu-smoke",
@@ -191,18 +229,120 @@ def _snapshot(source: str) -> Path:
     )
 
 
-def _rows(prompts_path: Path, limit: int | None) -> list[dict]:
-    """按原文件顺序读取 prompt rows喵。"""
+def _rows(
+    prompts_path: Path,
+    limit: int | None,
+    side: str = "head",
+) -> tuple[list[dict], int]:
+    """按原文件顺序读取 prompt rows，并返回在全局语料中的起始下标喵。
+
+    输入:
+        prompts_path: 训练语料喵。
+        limit: 最多取几条；None 表示全部喵。
+        side: `head` 取前 limit 条，`tail` 取后 limit 条喵。
+    输出:
+        `(rows, offset)`，`offset` 是这些行在完整语料里的起始下标喵。
+    预期:
+        `tail` 用于 CPU 试水时落在最短样本上，避免一上来就吃 3235 token 的头部喵。
+    """
     rows = [
         json.loads(line)
         for line in prompts_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    if limit is not None:
-        rows = rows[:limit]
     if not rows:
         raise ValueError("没有训练 prompts喵")
-    return rows
+    offset = 0
+    if limit is not None:
+        if limit <= 0:
+            raise ValueError("--limit-prompts 必须大于 0喵")
+        if side == "tail":
+            offset = max(0, len(rows) - limit)
+            rows = rows[offset:]
+        else:
+            rows = rows[:limit]
+    if not rows:
+        raise ValueError("没有训练 prompts喵")
+    return rows, offset
+
+
+def _batch_costs(
+    batches: Sequence[Sequence[int]], lengths: Sequence[int]
+) -> list[int]:
+    """返回每批的真实 token 成本，用于把批次公平分给两卡喵。"""
+    costs: list[int] = []
+    for batch in batches:
+        total = 0
+        for value in batch:
+            index = int(value)
+            if not 0 <= index < len(lengths):
+                raise IndexError(f"prompt 下标 {index} 越界喵")
+            total += int(lengths[index])
+        costs.append(total)
+    return costs
+
+
+def _snake_split(
+    positions: Sequence[int],
+    costs: Sequence[int],
+    world_size: int,
+) -> list[list[int]]:
+    """按成本降序蛇形把一步内的批次分给各 rank，每个 rank 数量相等喵。
+
+    输入:
+        positions: 本步全局批次位置列表，长度必须是 world_size 的整数倍喵。
+        costs: 与批次下标对齐的 token 成本喵。
+        world_size: 进程数喵。
+    输出:
+        每个 rank 的批次位置列表，长度全部相等，内部按全局顺序升序排列喵。
+    预期:
+        数量必须相等，否则 DDP 每个优化步的 allreduce 次数不一致会直接挂住；
+        蛇形只是让两卡拿到的 token 总量尽量接近，不改变数量喵。
+    """
+    if world_size <= 0:
+        raise ValueError("world_size 必须大于 0喵")
+    count = len(positions)
+    if count % world_size != 0:
+        raise ValueError(
+            f"一步内 {count} 批无法被 {world_size} 个 rank 均分喵"
+        )
+    order = sorted(
+        range(count),
+        key=lambda slot: (-int(costs[int(positions[slot])]), slot),
+    )
+    shares: list[list[int]] = [[] for _ in range(world_size)]
+    for index, slot in enumerate(order):
+        cycle, step = divmod(index, world_size)
+        rank = step if cycle % 2 == 0 else world_size - 1 - step
+        shares[rank].append(int(positions[slot]))
+    for share in shares:
+        share.sort()
+    return shares
+
+
+def _pad_batches_to_multiple(
+    batches: Sequence[Sequence[int]], per_step: int
+) -> tuple[list[list[int]], int]:
+    """把全局批次表补齐到 per_step 的整数倍，返回补了几批喵。
+
+    输入:
+        batches: 全局批次表喵。
+        per_step: 一个优化步消耗的批次数（grad_accum × world_size）喵。
+    输出:
+        `(padded, duplicated)`；`duplicated` 是重复的批次数量喵。
+    预期:
+        只重复最后一批（降序语料里最短的那批），保证每一步两卡批次数相等；
+        语料量不为零时绝不让最后一步拿不到批次喵。
+    """
+    if per_step <= 0:
+        raise ValueError("per_step 必须大于 0喵")
+    table = [list(batch) for batch in batches]
+    if not table:
+        raise ValueError("全局批次表为空喵")
+    duplicated = (-len(table)) % per_step
+    for _ in range(duplicated):
+        table.append(list(table[-1]))
+    return table, duplicated
 
 
 def _prompt_pairs(prompt_count: int, world_size: int) -> list[list[int]]:
@@ -272,6 +412,152 @@ def _load_training_state(
     scheduler.load_state_dict(state["scheduler"])
 
 
+def _lora_state_identity(
+    args: argparse.Namespace,
+    *,
+    taps: Sequence[int],
+    alignment: str,
+    world_size: int,
+    corpus_fingerprint: str,
+) -> dict:
+    """构造 LoRA 断点复用所需的身份字典喵。
+
+    输入:
+        args: 本次训练参数喵。
+        taps/alignment: 实际生效的抽头层与对齐方式喵。
+        world_size: 进程数喵。
+        corpus_fingerprint: 语料 sha256喵。
+    输出:
+        可直接写进 JSON 的字典喵。
+    预期:
+        只有全部字段一致才允许续跑；任何一项不同都从头开始，
+        避免把旧优化器状态接到新配置上喵。
+    """
+    return {
+        "version": 1,
+        "corpus_fingerprint": corpus_fingerprint,
+        "student": str(args.student),
+        "projection": str(Path(args.projection).expanduser().resolve()),
+        "tokenizer_file": (
+            str(args.tokenizer_file.expanduser().resolve())
+            if args.tokenizer_file is not None
+            else None
+        ),
+        "target_tokenizer_file": (
+            str(args.target_tokenizer_file.expanduser().resolve())
+            if args.target_tokenizer_file is not None
+            else None
+        ),
+        "taps": [int(value) for value in taps],
+        "alignment": alignment,
+        "dtype": args.dtype,
+        "world_size": world_size,
+        "limit_prompts": args.limit_prompts,
+        "limit_from": args.limit_from,
+        "max_batch_tokens": args.batch_tokens,
+        "max_batch_prompts": args.max_batch_prompts,
+        "max_padded_tokens": args.max_padded_tokens,
+        "grad_accum": args.grad_accum,
+        "rank": args.rank,
+        "alpha": args.alpha,
+        "lora_target_modules": args.lora_target_modules,
+        "lora_lr": args.lora_lr,
+        "projection_lr": args.projection_lr,
+        "epochs": args.epochs,
+        "max_steps": args.max_steps,
+    }
+
+
+def _save_lora_state(
+    state_dir: Path,
+    identity: dict,
+    completed_steps: int,
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler,
+) -> Path:
+    """原子保存 LoRA 断点并更新指针，返回指针路径喵。
+
+    输入:
+        state_dir: 可写断点目录喵。
+        identity: 任务身份字典喵。
+        completed_steps: 已完成的优化步数喵。
+        model/optimizer/scheduler: 含可训练张量与完整训练状态喵。
+    输出:
+        `state_dir/rank-0.json` 指针路径喵。
+    预期:
+        先写 safetensors 与优化器文件，再原子替换指针；
+        目录里只保留最新一份断点，避免数据集版本无限增长喵。
+    """
+    state_dir = Path(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    _checkpoint(model, optimizer, scheduler, state_dir, completed_steps)
+    pointer = state_dir / "rank-0.json"
+    temporary = state_dir / ".rank-0.json.tmp"
+    temporary.write_text(
+        json.dumps(
+            {
+                "identity": identity,
+                "completed_steps": int(completed_steps),
+                "checkpoint": f"checkpoint-{int(completed_steps)}.safetensors",
+                "training": f"checkpoint-{int(completed_steps)}.pt",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary, pointer)
+    for old in state_dir.glob("checkpoint-*"):
+        if old.name not in (
+            f"checkpoint-{int(completed_steps)}.safetensors",
+            f"checkpoint-{int(completed_steps)}.pt",
+        ):
+            old.unlink()
+    return pointer
+
+
+def _load_lora_state(
+    state_dir: Path,
+    identity: dict,
+) -> tuple[int, Path | None]:
+    """读取断点指针并校验任务身份喵。
+
+    输入:
+        state_dir: 断点目录喵。
+        identity: 本次任务身份字典喵。
+    输出:
+        `(completed_steps, checkpoint 路径或 None)`喵。
+    预期:
+        目录不存在、指针缺失或身份不一致时返回 `(0, None)` 并打印原因；
+        身份一致但文件缺失才抛错，避免静默从零开始烧配额喵。
+    """
+    state_dir = Path(state_dir)
+    pointer = state_dir / "rank-0.json"
+    if not pointer.is_file():
+        return 0, None
+    try:
+        payload = json.loads(pointer.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"{pointer} 无法读取喵") from error
+    if payload.get("identity") != identity:
+        print(
+            f"[lora] 断点配置与本次不一致，忽略旧断点：{pointer}喵",
+            flush=True,
+        )
+        return 0, None
+    steps = int(payload["completed_steps"])
+    checkpoint = state_dir / str(payload["checkpoint"])
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f"断点缺少 {checkpoint}喵")
+    if not (state_dir / str(payload["training"])).is_file():
+        raise FileNotFoundError(
+            f"断点缺少 {state_dir / str(payload['training'])}喵"
+        )
+    return steps, checkpoint
+
+
 def _build_model(args, student: Path, device: torch.device, dtype: torch.dtype):
     """加载冻结学生主干、挂 LoRA 和可训练投影喵。"""
     from peft import LoraConfig, get_peft_model
@@ -281,6 +567,8 @@ def _build_model(args, student: Path, device: torch.device, dtype: torch.dtype):
     num_layers = config_layer_count(config)
     is_qwen = str(text_config.get("model_type", "")).startswith("qwen3_5")
     if is_qwen:
+        from moss_small_encoder.encode.encoder import TextEncoder
+
         encoder = TextEncoder(student, device=device, dtype=dtype)
         text_model = encoder.model
     else:
@@ -294,7 +582,12 @@ def _build_model(args, student: Path, device: torch.device, dtype: torch.dtype):
         text_model = text_model.to(device)
         for parameter in text_model.parameters():
             parameter.requires_grad_(False)
-    text_model.gradient_checkpointing_enable()
+    # tap 由 forward hook 捕获；reentrant checkpointing 的首次前向在 no_grad 下执行，
+    # hook 拿到的是无梯度张量，主干 LoRA 会收不到梯度。改用非重入实现后，首次前向
+    # 走正常计算图、反向按需重算，既保住显存又让 tap 带梯度喵。
+    text_model.gradient_checkpointing_enable(
+        gradient_checkpointing_kwargs={"use_reentrant": False}
+    )
     if hasattr(text_model, "enable_input_require_grads"):
         text_model.enable_input_require_grads()
     projection, projection_meta = load_projection_adapter(args.projection)
@@ -336,6 +629,12 @@ def _build_model(args, student: Path, device: torch.device, dtype: torch.dtype):
         projection,
         taps,
     )
+    if getattr(args, "tbf16", False):
+        import tbf16 as tbf16_module
+
+        # 必须在 DDP 包装之前转换：convert 会替换 nn.Linear 与 SDPA 的调用路径喵
+        tbf16_module.convert(model, train=True)
+        print("[lora] tbf16.convert(train=True) 完成喵", flush=True)
     return model, projection_meta, taps
 
 
@@ -431,7 +730,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     }[args.dtype]
     torch.manual_seed(args.seed + rank)
     prompts_path = args.prompts or _find_prompts(args.input_root)
-    rows = _rows(prompts_path, args.limit_prompts)
+    rows, prompt_offset = _rows(prompts_path, args.limit_prompts, args.limit_from)
     student = _snapshot(args.student)
     model, projection_meta, taps = _build_model(args, student, device, dtype)
     target_tokenizer = load_target_tokenizer(
@@ -468,11 +767,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if rank == 0:
             print(f"[lora] 从 step={step} 恢复可训练参数喵", flush=True)
     ddp_model = (
+        # taps 不含最后一层输出，最后一层 LoRA 结构上不参与 loss；
+        # find_unused_parameters=False 会让 DDP 直接报「参数未参与 loss」喵
         torch.nn.parallel.DistributedDataParallel(
             model,
             device_ids=[device.index] if device.type == "cuda" else None,
             broadcast_buffers=False,
-            find_unused_parameters=False,
+            find_unused_parameters=True,
         )
         if world_size > 1
         else model
@@ -487,31 +788,66 @@ def main(argv: Sequence[str] | None = None) -> int:
         for parameter in group["params"]
     ]
     with TeacherShardCache.open(args.input_root, prompts_path) as cache:
-        lengths = cache.lengths[: len(rows)]
+        lengths = cache.lengths[prompt_offset : prompt_offset + len(rows)]
         if int(lengths.max()) > 4096:
             raise ValueError("存在超过 4096 token 的 prompt喵")
         epochs = max(1, args.epochs)
+        per_step = max(1, args.grad_accum) * world_size
+        costs: list[int] = []
+        duplicated = 0
         if args.batch_tokens > 0:
-            local_indices = partition_prompt_indices(len(rows), rank, world_size)
-            batched_groups = plan_prompt_batches(
+            planned = plan_prompt_batches(
                 lengths,
-                prompt_indices=local_indices,
                 max_tokens=args.batch_tokens,
                 max_prompts=args.max_batch_prompts,
+                max_padded_tokens=args.max_padded_tokens,
             )
-            estimated_batches = len(batched_groups)
+            batched_groups, duplicated = _pad_batches_to_multiple(planned, per_step)
+            costs = _batch_costs(batched_groups, lengths)
+            steps_per_epoch = max(1, len(batched_groups) // per_step)
+            if rank == 0:
+                print(
+                    f"[lora] 全局 {len(batched_groups)} 批，每步 {per_step} 批，"
+                    f"每轮 {steps_per_epoch} 步，补足重复 {duplicated} 批喵",
+                    flush=True,
+                )
         else:
             batched_groups = None
-            estimated_batches = len(_prompt_pairs(len(rows), world_size))
-        steps_per_epoch = max(
-            1, math.ceil(estimated_batches / max(1, args.grad_accum))
-        )
+            steps_per_epoch = len(_prompt_pairs(len(rows), world_size))
         total_steps = args.max_steps or (steps_per_epoch * epochs)
         scheduler = _build_scheduler(
             optimizer, total_steps, max(1, total_steps // 10)
         )
         if args.resume:
             _load_training_state(args.resume, optimizer, scheduler)
+        state_dir = (
+            Path(args.state_dir) if args.state_dir else args.output_dir / "state"
+        )
+        identity = _lora_state_identity(
+            args,
+            taps=taps,
+            alignment=alignment_mode,
+            world_size=world_size,
+            corpus_fingerprint=cache.corpus_fingerprint,
+        )
+        if args.state_dataset:
+            download_state_dataset(
+                args.state_dataset,
+                state_dir,
+                input_root=args.input_root,
+                label="lora",
+            )
+        state_steps, state_checkpoint = _load_lora_state(state_dir, identity)
+        if state_checkpoint is not None and state_steps > step:
+            load_trainable_state_dict(model, _resume_state(state_checkpoint))
+            _load_training_state(state_checkpoint, optimizer, scheduler)
+            step = state_steps
+            if rank == 0:
+                print(
+                    f"[lora] 从断点 step={step} 恢复：{state_checkpoint}喵",
+                    flush=True,
+                )
+        checkpoints_saved = 0
         amp_enabled = dtype == torch.bfloat16
         args.output_dir.mkdir(parents=True, exist_ok=True)
         log_path = args.output_dir / "train.log"
@@ -520,6 +856,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             log_handle.write(
                 f"start world_size={world_size} student={args.student} "
                 f"projection={args.projection} rank={args.rank} step={step}\n"
+            )
+            log_handle.write(
+                f"plan batches={len(batched_groups) if batched_groups else 0} "
+                f"per_step={per_step} steps_per_epoch={steps_per_epoch} "
+                f"duplicated={duplicated} total_steps={total_steps}\n"
             )
             print(
                 f"[lora] trainable={sum(p.numel() for p in trainable):,} "
@@ -535,22 +876,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             if step >= total_steps:
                 break
             if batched_groups is not None:
-                first_batch = (
-                    skip_groups * args.grad_accum if epoch == start_epoch else 0
-                )
-                for group_start in range(
-                    first_batch, len(batched_groups), args.grad_accum
-                ):
+                first_step = skip_groups if epoch == start_epoch else 0
+                step_started = time.monotonic()
+                for local_step in range(first_step, steps_per_epoch):
                     if step >= total_steps:
                         break
-                    group = batched_groups[
-                        group_start : group_start + args.grad_accum
-                    ]
+                    positions = list(
+                        range(
+                            local_step * per_step,
+                            local_step * per_step + per_step,
+                        )
+                    )
+                    mine = _snake_split(positions, costs, world_size)[rank]
                     optimizer.zero_grad(set_to_none=True)
                     loss_numerator = 0.0
                     cosine_numerator = 0.0
                     sample_count = 0
-                    for batch_index, batch in enumerate(group):
+                    step_tokens = 0
+                    io_seconds = 0.0
+                    for batch_index, position in enumerate(mine):
+                        batch = batched_groups[position]
                         alignments = [
                             build_alignment(
                                 wrapped_texts[index],
@@ -601,9 +946,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                             )
                             for alignment in alignments
                         ]
+                        read_started = time.monotonic()
                         teacher_flat = torch.from_numpy(
-                            cache.read_prompts(batch, drop_first=False)
+                            cache.read_prompts(
+                                [
+                                    prompt_offset + int(value)
+                                    for value in batch
+                                ],
+                                drop_first=False,
+                            )
                         ).to(device=device, dtype=dtype)
+                        io_seconds += time.monotonic() - read_started
                         max_target = max(expected)
                         teacher = torch.zeros(
                             (
@@ -624,7 +977,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             ddp_model.no_sync()
                             if (
                                 world_size > 1
-                                and batch_index + 1 < len(group)
+                                and batch_index + 1 < len(mine)
                             )
                             else nullcontext()
                         )
@@ -646,37 +999,45 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 body_mask,
                                 rope_factory,
                             )
-                            scaled_loss = loss / len(group)
+                            scaled_loss = loss / len(mine)
                         scaled_loss.backward()
                         loss_numerator += float(loss.detach().cpu())
                         cosine_numerator += float(cosine.cpu())
                         sample_count += len(batch)
+                        step_tokens += sum(
+                            int(lengths[int(value)]) for value in batch
+                        )
                     torch.nn.utils.clip_grad_norm_(
                         trainable, args.max_grad_norm
                     )
                     optimizer.step()
                     scheduler.step()
                     step += 1
-                    stats = torch.tensor(
-                        [
-                            loss_numerator,
-                            cosine_numerator,
-                            float(sample_count * world_size),
-                        ],
-                        device=device,
+                    local_seconds = max(time.monotonic() - step_started, 1e-9)
+                    micro = max(len(mine), 1)
+                    loss_value = loss_numerator / micro
+                    cosine_value = cosine_numerator / micro
+                    util = "n/a"
+                    if device.type == "cuda":
+                        try:
+                            util = f"{torch.cuda.utilization(device)}%"
+                        except Exception:  # noqa: BLE001 - 取不到利用率不能中断训练
+                            util = "n/a"
+                    # 每个 rank 自己打一行，绝不只靠 rank0 的合并数字喵
+                    # 顺带打当前学习率：参数组 0=LoRA、1=投影，warmup 期两者都没到峰值喵
+                    message = (
+                        f"step={step} rank={rank} tokens={step_tokens} "
+                        f"secs={local_seconds:.2f} "
+                        f"tok/s={step_tokens / local_seconds:,.0f} "
+                        f"util={util} io={io_seconds:.2f}s "
+                        f"lr={optimizer.param_groups[0]['lr']:.2e}/"
+                        f"{optimizer.param_groups[1]['lr']:.2e} "
+                        f"loss={loss_value:.6f} cosine={cosine_value:.6f}"
                     )
-                    if world_size > 1:
-                        torch.distributed.all_reduce(stats)
-                    if rank == 0:
-                        loss_value, cosine_value, count = stats.tolist()
-                        loss_value /= max(count, 1.0)
-                        cosine_value /= max(count, 1.0)
-                        message = (
-                            f"step={step} loss={loss_value:.6f} "
-                            f"cosine={cosine_value:.6f}"
-                        )
-                        print(message, flush=True)
+                    print(message, flush=True)
+                    if log_handle is not None:
                         log_handle.write(message + "\n")
+                    step_started = time.monotonic()
                     if step % args.save_every == 0 or step == total_steps:
                         if rank == 0:
                             _checkpoint(
@@ -686,6 +1047,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 args.output_dir,
                                 step,
                             )
+                            _save_lora_state(
+                                state_dir,
+                                identity,
+                                step,
+                                model,
+                                optimizer,
+                                scheduler,
+                            )
+                            checkpoints_saved += 1
+                            upload_every = max(1, args.state_upload_every)
+                            if args.state_dataset and (
+                                checkpoints_saved % upload_every == 0
+                                or step >= total_steps
+                            ):
+                                upload_state_dataset(
+                                    args.state_dataset,
+                                    state_dir,
+                                    f"step {step}",
+                                    label="lora",
+                                )
                         if world_size > 1:
                             torch.distributed.barrier()
                 continue
@@ -791,7 +1172,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     loss_value /= max(sample_count, 1.0)
                     cosine_value /= max(sample_count, 1.0)
                     message = (
-                        f"step={step} loss={loss_value:.6f} "
+                        f"step={step} "
+                        f"lr={optimizer.param_groups[0]['lr']:.2e}/"
+                        f"{optimizer.param_groups[1]['lr']:.2e} "
+                        f"loss={loss_value:.6f} "
                         f"cosine={cosine_value:.6f}"
                     )
                     print(message, flush=True)
@@ -856,3 +1240,4 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

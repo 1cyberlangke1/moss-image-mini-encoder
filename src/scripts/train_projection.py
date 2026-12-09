@@ -14,14 +14,13 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import argparse
 import json
-import shutil
 import subprocess
 import sys
 import time
+from datetime import timedelta
 from pathlib import Path
 from typing import Mapping, Sequence
 
-import numpy as np
 import torch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -31,6 +30,7 @@ from moss_small_encoder.tokenizer import MOSS_TEMPLATE
 from moss_small_encoder.train.alignment import (
     partition_prompt_indices,
     plan_prompt_batches,
+    weighted_blocks,
 )
 from moss_small_encoder.train.cross_alignment import (
     align_hidden_sequence,
@@ -41,6 +41,10 @@ from moss_small_encoder.train.cross_alignment import (
     tokenizer_pad_id,
 )
 from moss_small_encoder.train.export import save_linear
+from moss_small_encoder.train.kaggle_state import (
+    download_state_dataset,
+    upload_state_dataset,
+)
 from moss_small_encoder.train.projection import fit_projection, reduce_accumulator
 from moss_small_encoder.train.ridge import (
     RidgeAccumulator,
@@ -60,7 +64,14 @@ def _distributed_context() -> tuple[int, int, int, torch.device]:
     if world_size > 1:
         # 唯一一次集合通信是收尾时的 CPU 统计量求和，用 gloo 就够；
         # 这样缩尾阶段不初始化 NCCL，也不让 GPU 驱动参与通信喵。
-        torch.distributed.init_process_group("gloo")
+        # 超时写成显式 1800 秒并打进日志，不靠默认值：
+        # 分活之后每回合只会等分钟级，真死等就在 30 分钟报错，不会空转到会话上限喵。
+        timeout = timedelta(minutes=30)
+        torch.distributed.init_process_group("gloo", timeout=timeout)
+        print(
+            f"[projection] 进程组 gloo 超时={int(timeout.total_seconds())}s喵",
+            flush=True,
+        )
     if has_cuda:
         torch.cuda.set_device(local_rank)
         device = torch.device("cuda", local_rank)
@@ -441,13 +452,14 @@ def _align_batch(
     return torch.cat(rows, dim=0)
 
 
-def _iter_teacher_reads(cache, batches, drop_first: bool = False):
+def _iter_teacher_reads(cache, batches, drop_first: bool = False, offset: int = 0):
     """按批顺序预读教师特征，让磁盘读取与上一批计算重叠喵。
 
     输入:
         cache: 提供 `read_prompts(batch, drop_first)` 的教师缓存。
-        batches: 已切好的批列表。
+        batches: 已切好的批列表，里面的下标是「相对当前子集」的本地下标。
         drop_first: 是否丢弃每条 prompt 的 token 0。
+        offset: 本地下标到全局 prompt 下标的偏移；取尾部子集时非零喵。
     输出:
         逐批产出 `[tokens, d_out]` float32 numpy 数组。
     预期:
@@ -458,15 +470,83 @@ def _iter_teacher_reads(cache, batches, drop_first: bool = False):
         return
     from concurrent.futures import ThreadPoolExecutor
 
+    def read(batch):
+        """把本地批下标平移到全局下标后再读教师特征喵。"""
+        return cache.read_prompts([int(index) + offset for index in batch], drop_first)
+
     with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(cache.read_prompts, batches[0], drop_first)
+        future = pool.submit(read, batches[0])
         for index in range(len(batches)):
             rows = future.result()
             if index + 1 < len(batches):
-                future = pool.submit(
-                    cache.read_prompts, batches[index + 1], drop_first
-                )
+                future = pool.submit(read, batches[index + 1])
             yield rows
+
+
+def _agree_completed_rounds(
+    local_rounds: int, total_rounds: int, world_size: int
+) -> int:
+    """确认各 rank 的断点回合一致，避免同一批统计量被重复累加喵。
+
+    输入:
+        local_rounds: 本 rank 断点里已完成的回合数。
+        total_rounds: 当前参数下的总回合数，各 rank 相同。
+        world_size: 进程数。
+    输出: 所有 rank 一致的已完成回合数；单卡或未初始化分布式时原样返回。
+    预期:
+        条件由 all_gather 的结果算出，所以不一致时所有 rank 同时报错，
+        绝不静默取最小值，避免把已经算过的回合再加一遍喵。
+    """
+    if world_size <= 1 or not torch.distributed.is_initialized():
+        if not 0 <= int(local_rounds) <= int(total_rounds):
+            raise ValueError(f"断点回合 {local_rounds} 超出 0..{total_rounds}喵")
+        return int(local_rounds)
+    local = torch.tensor([int(local_rounds)], dtype=torch.int64)
+    gathered = [torch.zeros(1, dtype=torch.int64) for _ in range(world_size)]
+    torch.distributed.all_gather(gathered, local)
+    seen = sorted({int(item.item()) for item in gathered})
+    if len(seen) != 1 or not 0 <= seen[0] <= int(total_rounds):
+        raise ValueError(
+            f"各 rank 断点回合不一致：{seen}，总回合 {total_rounds}，"
+            "请清空断点目录后重跑喵"
+        )
+    return seen[0]
+
+
+def _gather_speeds(
+    local_tokens: int,
+    local_seconds: float,
+    world_size: int,
+    previous: Sequence[float],
+) -> list[float]:
+    """汇总各 rank 本回合速度，作为下一回合分活的权重喵。
+
+    输入:
+        local_tokens: 本 rank 本回合实际累加的 token 数。
+        local_seconds: 本回合墙钟耗时。
+        world_size: 进程数。
+        previous: 上一回合权重；本回合没分到活的 rank 沿用旧值。
+    输出: 长度 world_size 的 token/秒 列表，所有 rank 完全一致。
+    预期:
+        集合通信张量固定放在 CPU；单卡或未初始化分布式时直接返回本 rank 速度喵。
+    """
+    rate = float(local_tokens) / float(local_seconds) if local_seconds > 0 else 0.0
+    if world_size <= 1 or not torch.distributed.is_initialized():
+        return [max(rate, 1e-9)]
+    local = torch.tensor(
+        [float(local_tokens), float(local_seconds)], dtype=torch.float64
+    )
+    gathered = [torch.zeros(2, dtype=torch.float64) for _ in range(world_size)]
+    torch.distributed.all_gather(gathered, local)
+    speeds: list[float] = []
+    for index, item in enumerate(gathered):
+        tokens = float(item[0].item())
+        seconds = float(item[1].item())
+        value = tokens / seconds if seconds > 0 else 0.0
+        if value <= 0.0 and index < len(previous):
+            value = float(previous[index])
+        speeds.append(max(value, 1e-9))
+    return speeds
 
 
 def _pad_alignment_ids(
@@ -515,7 +595,7 @@ def _projection_state_identity(
     预期只有全部字段一致时，才允许恢复已有的 Ridge 统计量。
     """
     return {
-        "version": 3,
+        "version": 4,
         "corpus_fingerprint": corpus_fingerprint,
         "student": str(args.student),
         "tokenizer_file": (
@@ -536,6 +616,7 @@ def _projection_state_identity(
         "max_batch_tokens": args.max_batch_tokens,
         "max_batch_prompts": args.max_batch_prompts,
         "max_padded_tokens": args.max_padded_tokens,
+        "round_batches": int(args.round_batches),
     }
 
 
@@ -548,7 +629,7 @@ def _load_projection_state(
     """读取单个 rank 的 Ridge 统计量与已完成批次数喵。
 
     输入是断点目录、rank、当前任务身份和设备。
-    输出是累加器与下一批从 1 开始的批序号；没有指针时返回 `(None, 0)`。
+    输出是累加器与已完成回合数；没有指针时返回 `(None, 0)`。
     预期任务身份不一致或统计文件损坏时立即失败，避免混入旧数据。
     """
     pointer = state_dir / f"rank-{rank}.json"
@@ -556,8 +637,13 @@ def _load_projection_state(
         return None, 0
     payload = json.loads(pointer.read_text(encoding="utf-8"))
     if payload.get("identity") != identity:
-        raise ValueError(f"投影断点配置不一致：{pointer}喵")
-    next_batch = int(payload["next_batch"])
+        # 旧版本留下的断点配置不同，直接忽略并从零开始，不让作业启动就死喵。
+        print(
+            f"[projection] 断点配置与本次不一致，忽略旧断点：{pointer}喵",
+            flush=True,
+        )
+        return None, 0
+    completed_rounds = int(payload["completed_rounds"])
     accumulator_path = state_dir / str(payload["accumulator"])
     accumulator = load_accumulator(
         accumulator_path,
@@ -566,27 +652,27 @@ def _load_projection_state(
     )
     if accumulator is None:
         raise ValueError(f"投影断点统计损坏：{accumulator_path}喵")
-    return accumulator, next_batch
+    return accumulator, completed_rounds
 
 
 def _save_projection_state(
     state_dir: Path,
     rank: int,
-    completed_batches: int,
+    completed_rounds: int,
     accumulator: RidgeAccumulator,
     identity: dict,
 ) -> None:
-    """原子保存单个 rank 的 Ridge 统计量和已完成批次数喵。
+    """原子保存单个 rank 的 Ridge 统计量和已完成回合数喵。
 
-    输入是断点目录、rank、游标、累加器与任务身份。
+    输入是断点目录、rank、回合游标、累加器与任务身份。
     输出是版本化 `.npz` 和原子替换后的 `rank-<n>.json`。
-    预期进程中断最多留下无人引用的临时文件，不会暴露半写统计量。
+    预期进程中断最多留下无人引用的临时文件，不会暴露半写统计量喵。
     """
     state_dir.mkdir(parents=True, exist_ok=True)
-    accumulator_name = f"rank-{rank}-step-{completed_batches:08d}.npz"
+    accumulator_name = f"rank-{rank}-round-{completed_rounds:04d}.npz"
     accumulator_path = state_dir / accumulator_name
     temporary_accumulator = state_dir / (
-        f".rank-{rank}-step-{completed_batches:08d}.pending.npz"
+        f".rank-{rank}-round-{completed_rounds:04d}.pending.npz"
     )
     save_accumulator(temporary_accumulator, accumulator)
     os.replace(temporary_accumulator, accumulator_path)
@@ -597,7 +683,7 @@ def _save_projection_state(
         json.dumps(
             {
                 "identity": identity,
-                "next_batch": completed_batches,
+                "completed_rounds": completed_rounds,
                 "accumulator": accumulator_name,
             },
             ensure_ascii=False,
@@ -607,7 +693,7 @@ def _save_projection_state(
         encoding="utf-8",
     )
     os.replace(temporary_pointer, pointer)
-    for old in state_dir.glob(f"rank-{rank}-step-*.npz"):
+    for old in state_dir.glob(f"rank-{rank}-round-*.npz"):
         if old != accumulator_path:
             old.unlink()
 
@@ -629,33 +715,11 @@ def _download_state_dataset(
         本地已有 `rank-0.json` 时跳过；数据集里没有断点时复制空目录，
         训练从头开始喵。
     """
-    state_dir = Path(state_dir)
-    if (state_dir / "rank-0.json").is_file():
-        print(f"[projection] 本地已有断点，跳过下载 {handle}喵", flush=True)
-        return
-    slug = handle.split("/", 1)[-1]
-    mounted = Path(input_root) / slug
-    if mounted.is_dir():
-        source = mounted
-        source_kind = "挂载"
-    else:
-        import kagglehub
-
-        source = Path(kagglehub.dataset_download(handle))
-        source_kind = "kagglehub"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    copied = 0
-    for item in source.rglob("*"):
-        if not item.is_file():
-            continue
-        target = state_dir / item.relative_to(source)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(item, target)
-        copied += 1
-    print(
-        f"[projection] 从 {handle}（{source_kind}）恢复断点："
-        f"{copied} 个文件 -> {state_dir}喵",
-        flush=True,
+    download_state_dataset(
+        handle,
+        Path(state_dir),
+        input_root=Path(input_root),
+        label="projection",
     )
 
 
@@ -671,15 +735,7 @@ def _upload_state_dataset(handle: str, state_dir: Path, note: str) -> None:
     预期:
         只在单 rank 断点上调用，避免多 rank 同时写同一数据集喵。
     """
-    import kagglehub
-
-    kagglehub.dataset_upload(
-        handle,
-        str(Path(state_dir)),
-        version_notes=note,
-    )
-    print(f"[projection] 断点已上传 {handle}：{note}喵", flush=True)
-
+    upload_state_dataset(handle, Path(state_dir), note, label="projection")
 
 def _is_qwen35(source: Path) -> bool:
     """从 config.json 判断是否可直接使用项目的 Qwen3.5 TextEncoder喵。"""
@@ -744,6 +800,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         help="自动 batch 允许占用的显存比例喵",
     )
     parser.add_argument(
+        "--round-batches",
+        type=int,
+        default=400,
+        help="每回合全局批数，回合结束后按实测速度重新分活喵",
+    )
+    parser.add_argument(
         "--checkpoint-every",
         type=int,
         default=100,
@@ -767,12 +829,20 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--limit-prompts", type=int)
     parser.add_argument(
+        "--limit-from",
+        choices=("head", "tail"),
+        default="head",
+        help="--limit-prompts 从语料头部还是尾部取值；尾部是最短样本喵",
+    )
+    parser.add_argument(
         "--output", type=Path, default=Path("output/projection.safetensors")
     )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.ridge_lambda < 0:
         parser.error("--ridge-lambda 必须非负喵")
+    if args.round_batches <= 0:
+        parser.error("--round-batches 必须为正喵")
     if args.checkpoint_every < 0:
         parser.error("--checkpoint-every 必须非负喵")
     if args.max_padded_tokens < 0:
@@ -791,19 +861,23 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     """运行双卡流式闭式拟合并导出适配器喵。"""
     args = _parse_args(argv)
-    if (
-        not args.worker
-        and "RANK" not in os.environ
-        and torch.cuda.is_available()
-        and torch.cuda.device_count() > 1
-    ):
+    forced_nproc = int(os.environ.get("PROJECTION_NPROC", "0") or 0)
+    nproc = 0
+    if not args.worker and "RANK" not in os.environ:
+        if torch.cuda.is_available() and torch.cuda.device_count() > 1:
+            nproc = torch.cuda.device_count()
+        elif forced_nproc > 1:
+            # CPU 校验用：没有多卡时也起多个进程，
+            # 让分活、回传与回合断点这些分支真的被执行喵。
+            nproc = forced_nproc
+    if nproc > 1:
         command = [
             sys.executable,
             "-m",
             "torch.distributed.run",
             "--standalone",
             "--nproc_per_node",
-            str(torch.cuda.device_count()),
+            str(nproc),
             str(Path(__file__).resolve()),
             *(sys.argv[1:] if argv is None else list(argv)),
             "--worker",
@@ -824,8 +898,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     num_layers = config_layer_count(model_config)
     prompts_path = args.prompts or _find_prompts(args.input_root)
     rows = _load_rows(prompts_path)
+    prompt_offset = 0
     if args.limit_prompts is not None:
-        rows = rows[: args.limit_prompts]
+        if args.limit_from == "tail":
+            prompt_offset = max(0, len(rows) - int(args.limit_prompts))
+            rows = rows[prompt_offset:]
+        else:
+            rows = rows[: args.limit_prompts]
     taps = resolve_taps(args.taps, num_layers)
     dtype = {
         "bfloat16": torch.bfloat16,
@@ -837,7 +916,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.limit_prompts is not None:
             if args.limit_prompts > cache.n_prompts:
                 raise ValueError("--limit-prompts 超过教师缓存 prompt 数喵")
-        lengths = cache.lengths[: len(rows)]
+        lengths = cache.lengths[prompt_offset : prompt_offset + len(rows)]
         print(
             f"[projection] rank{rank}/{world_size} teacher "
             f"n_prompts={cache.n_prompts} "
@@ -872,8 +951,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             or args.output.with_name(f"{args.output.stem}.checkpoint")
         )
         if args.state_dataset:
-            if world_size > 1:
-                raise ValueError("--state-dataset 目前只支持 world_size=1喵")
             print(
                 f"[projection] rank{rank}/{world_size} "
                 f"跨会话断点数据集={args.state_dataset}喵",
@@ -931,9 +1008,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"{args.max_batch_tokens}喵",
                     flush=True,
                 )
-        batches = plan_prompt_batches(
+        global_batches = plan_prompt_batches(
             lengths,
-            prompt_indices=local_indices,
+            prompt_indices=None,
             max_tokens=args.max_batch_tokens,
             max_prompts=args.max_batch_prompts,
             max_padded_tokens=args.max_padded_tokens,
@@ -945,139 +1022,144 @@ def main(argv: Sequence[str] | None = None) -> int:
             alignment=alignment_mode,
             world_size=world_size,
         )
+        round_size = max(1, int(args.round_batches))
+        total_rounds = (len(global_batches) + round_size - 1) // round_size
         if args.checkpoint_every > 0:
-            accumulator, completed_batches = _load_projection_state(
+            accumulator, completed_rounds = _load_projection_state(
                 state_dir,
                 rank,
                 state_identity,
                 device,
             )
         else:
-            accumulator, completed_batches = None, 0
-        if completed_batches > len(batches):
-            raise ValueError(
-                f"rank {rank} 的断点游标 {completed_batches} "
-                f"超过当前批数 {len(batches)}喵"
-            )
-        if completed_batches:
+            accumulator, completed_rounds = None, 0
+        completed_rounds = _agree_completed_rounds(
+            completed_rounds, total_rounds, world_size
+        )
+        if completed_rounds:
             print(
-                f"[projection] rank{rank}/{world_size} 从 rank 断点恢复，"
-                f"已完成批次 {completed_batches}/{len(batches)}喵",
+                f"[projection] rank{rank}/{world_size} 从回合断点恢复，"
+                f"已完成 {completed_rounds}/{total_rounds} 回合喵",
                 flush=True,
             )
 
         student = probe_student
-        if student is None and completed_batches < len(batches):
+        if student is None and completed_rounds < total_rounds:
             student = (
                 QwenStudent(model_path, device, dtype)
                 if _is_qwen35(model_path)
                 else AutoStudent(model_path, device, dtype)
             )
-        total_train_tokens = int(
-            np.maximum(lengths[local_indices] - 1, 0).sum()
-        )
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
-        pending_batches = batches[completed_batches:]
-        report_every = 20 if len(pending_batches) >= 100 else 1
         forced_cache: dict[int, list[int]] = {}
-        teacher_reader = _iter_teacher_reads(
-            cache, batches[completed_batches:], drop_first=False
-        )
-        prepared = _iter_prepared_batches(
-            batches[completed_batches:],
-            wrapped_texts,
-            donor_tokenizer,
-            target_tokenizer,
-            alignment_mode,
-            forced_cache,
-            donor_pad_id,
-            lengths,
-        )
+        weights = [1.0] * world_size
         started = time.perf_counter()
         processed_tokens = 0
         last_state_upload = -1
         print(
             f"[projection] rank{rank}/{world_size} 开跑："
-            f"{len(pending_batches)} 批，{total_train_tokens:,} token，"
-            f"device={device}喵",
+            f"{len(global_batches):,} 批切成 {total_rounds} 回合，"
+            f"每回合 {round_size} 批，device={device}喵",
             flush=True,
         )
-        for batch_index, item in enumerate(prepared, completed_batches + 1):
-            (
-                batch,
-                alignments,
-                expected,
-                input_ids_cpu,
-                attention_mask_cpu,
-                donor_lengths,
-            ) = item
+        for round_index in range(completed_rounds, total_rounds):
+            chunk = global_batches[
+                round_index * round_size : (round_index + 1) * round_size
+            ]
+            block_start, block_stop = weighted_blocks(weights, len(chunk))[rank]
+            mine = chunk[block_start:block_stop]
+            round_tokens = 0
+            round_started = time.perf_counter()
+            if mine:
+                teacher_reader = _iter_teacher_reads(
+                    cache, mine, drop_first=False, offset=prompt_offset
+                )
+                prepared = _iter_prepared_batches(
+                    mine,
+                    wrapped_texts,
+                    donor_tokenizer,
+                    target_tokenizer,
+                    alignment_mode,
+                    forced_cache,
+                    donor_pad_id,
+                    lengths,
+                )
+                try:
+                    for item in prepared:
+                        (
+                            batch,
+                            alignments,
+                            expected,
+                            input_ids_cpu,
+                            attention_mask_cpu,
+                            donor_lengths,
+                        ) = item
+                        input_ids = input_ids_cpu.to(device)
+                        attention_mask = attention_mask_cpu.to(device)
+                        with torch.inference_mode():
+                            hidden = student.hidden(input_ids, attention_mask, taps)
+                            aligned = _align_batch(hidden, alignments, donor_lengths)
+                        y = next(teacher_reader)
+                        teacher = torch.from_numpy(y).to(
+                            device=device, dtype=torch.float32
+                        )
+                        del y
+                        if accumulator is None:
+                            accumulator = RidgeAccumulator(
+                                int(aligned.shape[1]),
+                                int(teacher.shape[1]),
+                                drop_first=1,
+                                device=device,
+                            )
+                        before = accumulator.n
+                        accumulator.add_tensor(aligned, teacher, lengths=expected)
+                        round_tokens += accumulator.n - before
+                finally:
+                    teacher_reader.close()
+                    prepared.close()
+            round_seconds = time.perf_counter() - round_started
+            processed_tokens += round_tokens
+            weights = _gather_speeds(
+                round_tokens, round_seconds, world_size, weights
+            )
+            extras = ""
+            if device.type == "cuda":
+                peak = torch.cuda.max_memory_allocated(device) / (1024**3)
+                extras = f" peak={peak:.2f}GiB"
+            rate = round_tokens / round_seconds if round_seconds > 0 else 0.0
             print(
-                f"[projection] rank{rank} 批 {batch_index}/{len(batches)} 开始："
-                f"input={tuple(input_ids_cpu.shape)} 条数={len(batch)}喵",
+                f"[projection] rank{rank}/{world_size} 回合 "
+                f"{round_index + 1}/{total_rounds}：本回合 "
+                f"{len(mine)} 批 / {round_tokens:,} token / "
+                f"{round_seconds:.1f} s = {rate:,.0f} tok/s，"
+                f"累计 {processed_tokens:,} token，各 rank 速度 "
+                f"{[round(value) for value in weights]}{extras}喵",
                 flush=True,
             )
-            input_ids = input_ids_cpu.to(device)
-            attention_mask = attention_mask_cpu.to(device)
-            with torch.inference_mode():
-                hidden = student.hidden(input_ids, attention_mask, taps)
-                aligned = _align_batch(hidden, alignments, donor_lengths)
-            y = next(teacher_reader)
-            teacher = torch.from_numpy(y).to(device=device, dtype=torch.float32)
-            del y
-            if accumulator is None:
-                accumulator = RidgeAccumulator(
-                    int(aligned.shape[1]),
-                    int(teacher.shape[1]),
-                    drop_first=1,
-                    device=device,
-                )
-            before = accumulator.n
-            accumulator.add_tensor(aligned, teacher, lengths=expected)
-            processed_tokens += accumulator.n - before
-            if (
-                args.checkpoint_every > 0
-                and batch_index % args.checkpoint_every == 0
-            ):
+            should_upload = bool(
+                args.state_dataset
+                and args.state_upload_every > 0
+                and (round_index + 1) % args.state_upload_every == 0
+            )
+            if args.checkpoint_every > 0 and accumulator is not None:
                 _save_projection_state(
                     state_dir,
                     rank,
-                    batch_index,
+                    round_index + 1,
                     accumulator,
                     state_identity,
                 )
-                if (
-                    args.state_dataset
-                    and rank == 0
-                    and args.state_upload_every > 0
-                    and batch_index % args.state_upload_every == 0
-                ):
-                    _upload_state_dataset(
-                        args.state_dataset,
-                        state_dir,
-                        f"step {batch_index}",
-                    )
-                    last_state_upload = batch_index
-            if batch_index % report_every == 0:
-                elapsed = time.perf_counter() - started
-                rate = processed_tokens / elapsed if elapsed > 0 else 0.0
-                util = ""
-                if device.type == "cuda":
-                    try:
-                        util = f" util={torch.cuda.utilization(device)}%"
-                    except Exception:
-                        util = ""
-                    peak = torch.cuda.max_memory_allocated(device) / (1024**3)
-                    util += f" peak={peak:.2f}GiB"
-                print(
-                    f"[projection] rank{rank}/{world_size} 批 "
-                    f"{batch_index}/{len(batches)} "
-                    f"本 rank {accumulator.n:,}/{total_train_tokens:,} token "
-                    f"{rate:,.0f} tok/s{util}喵",
-                    flush=True,
+            if should_upload and world_size > 1:
+                # 两个 rank 都写完本回合文件再上传，避免推上去缺一个 rank喵。
+                torch.distributed.barrier()
+            if should_upload and rank == 0:
+                _upload_state_dataset(
+                    args.state_dataset,
+                    state_dir,
+                    f"round {round_index + 1}",
                 )
-        teacher_reader.close()
-        prepared.close()
+                last_state_upload = round_index + 1
         if processed_tokens:
             elapsed = time.perf_counter() - started
             print(
@@ -1086,28 +1168,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"{elapsed:.1f} s = {processed_tokens / elapsed:,.0f} tok/s喵",
                 flush=True,
             )
-        if (
-            args.checkpoint_every > 0
-            and len(batches) > completed_batches
-            and len(batches) % args.checkpoint_every != 0
-        ):
-            _save_projection_state(
-                state_dir,
-                rank,
-                len(batches),
-                accumulator,
-                state_identity,
-            )
+        if args.state_dataset and world_size > 1:
+            # 收尾前也等两个 rank 落盘，保证最后一次上传是完整的喵。
+            torch.distributed.barrier()
         if (
             args.state_dataset
             and rank == 0
             and processed_tokens
-            and last_state_upload != len(batches)
+            and last_state_upload != total_rounds
         ):
             _upload_state_dataset(
                 args.state_dataset,
                 state_dir,
-                f"final {len(batches)}",
+                f"final {total_rounds}",
             )
         if accumulator is None:
             raise RuntimeError(f"rank {rank} 没有可训练 prompt喵")

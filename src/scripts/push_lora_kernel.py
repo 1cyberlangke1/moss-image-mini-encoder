@@ -1,0 +1,361 @@
+"""推送 LoRA 训练 Kernel：模型与维度全部由命令行传入，脚本不绑定任何权重喵。
+
+输入:
+    - `--student`：Kernel 里可见的学生模型目录或 HF ID喵。
+    - `--taps` / `--d-in` / `--d-out`：抽头层、输入宽度与目标宽度喵。
+    - 可选 `--model-source`：需要挂载 Kaggle 模型时填写喵。
+输出:
+    - `push_kernel/lora/<slug>/` 下的 kernel-metadata.json 与自包含 runner喵。
+预期:
+    脚本只发现语料、教师 13 片与 done；不写死任何模型名、维度或账号；
+    初始投影在 Kernel 内按传入维度合成，只验链路，不验画质喵。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Sequence
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+PUBLIC_REPO = "https://github.com/1cyberlangke1/moss-image-mini-encoder.git"
+TEACHER_PARTS = tuple(f"moss-teacher-gpu-v1-p{index:04d}" for index in range(1, 14))
+DONE_SLUG = "moss-teacher-gpu-v1-done"
+CORPUS_SLUG = "moss-corpus"
+RUNTIME_PACKAGES = ("peft==0.21.2",)
+
+RUNNER_TEMPLATE = '''\
+"""Kaggle LoRA 小样入口：由 push_lora_kernel.py 生成，禁止手改喵。
+
+输入: 挂载的语料、教师分片、done 与学生模型；维度来自命令行参数喵。
+输出: /kaggle/working 下的断点、LoRA、合并权重与日志喵。
+预期: 先跑断点单测，再用合成六张量投影跑小样，全程 CPU喵。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import torch
+
+REPO_URL = {repo_url!r}
+REPO_DIR = Path("/kaggle/working/moss-image-mini-encoder")
+SOURCE_OVERLAY = {source_overlay!r}
+RUNTIME_PACKAGES = json.loads({runtime_packages!r})
+TRAIN_ARGS = json.loads({train_args!r})
+CPU_WORLD_SIZE = {cpu_world_size!r}
+TBF16 = {tbf16!r}
+PROJECTION = {projection!r}
+D_IN = {d_in!r}
+D_OUT = {d_out!r}
+TAPS = {taps!r}
+
+
+def _run(command: list[str], cwd: Path | None = None) -> None:
+    """执行子进程并打印命令，失败即抛喵。"""
+    print("[lora] $", " ".join(command), flush=True)
+    subprocess.run(command, check=True, cwd=str(cwd) if cwd else None)
+
+
+def _print_env() -> None:
+    """打印一次系统环境底稿：任何 GPU 脚本开头都要留这一份喵。
+
+    输入: 无。
+    输出: 标准输出若干行。
+    预期: 解释器、torch 与 CUDA 构建版本、每张卡的算力与显存、关键包版本、驱动与 nvcc 版本喵。
+    """
+    print("=" * 20, "ENV", "=" * 20, flush=True)
+    print("python", sys.version.split()[0], flush=True)
+    print("torch", torch.__version__, "cuda_build", torch.version.cuda, flush=True)
+    print(
+        "cuda_available", torch.cuda.is_available(),
+        "devices", torch.cuda.device_count(), flush=True,
+    )
+    for index in range(torch.cuda.device_count()):
+        props = torch.cuda.get_device_properties(index)
+        print(
+            f"gpu{{index}} {{props.name}} cap{{props.major}}.{{props.minor}} "
+            f"{{props.total_memory / 2**30:.2f}}GiB", flush=True,
+        )
+    for module in ("transformers", "peft", "tokenizers", "safetensors", "tbf16"):
+        try:
+            print(module, __import__(module).__version__, flush=True)
+        except Exception:
+            print(module, "absent", flush=True)
+    for command in (
+        ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
+        ["nvcc", "--version"],
+    ):
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            lines = ((result.stdout or "") + (result.stderr or "")).strip().splitlines()
+            head = lines[-1] if command[0] == "nvcc" and lines else (lines[0] if lines else "empty")
+            print(command[0], "|", head, flush=True)
+        except Exception as error:  # noqa: BLE001 - 环境打印失败不能中断训练
+            print(command[0], "failed", type(error).__name__, flush=True)
+    print("=" * 45, flush=True)
+
+
+def _find_prompts() -> Path:
+    """在 /kaggle/input 找唯一 prompts.jsonl喵。"""
+    matches = sorted(Path("/kaggle/input").rglob("prompts.jsonl"))
+    if len(matches) != 1:
+        raise FileNotFoundError(f"预期一个 prompts.jsonl，实际 {{len(matches)}}喵")
+    return matches[0]
+
+
+def _write_synthetic_adapter(path: Path) -> None:
+    """写六张量合成投影，仅为验证链路，不代表任何训练质量喵。"""
+    from safetensors.torch import save_file
+
+    generator = torch.Generator().manual_seed(20261208)
+    weight = torch.randn((D_IN, D_OUT), generator=generator, dtype=torch.float32) * 0.01
+    tensors = {{
+        "weight": weight.to(torch.float16),
+        "mean_in": torch.zeros(D_IN, dtype=torch.float32),
+        "std_in": torch.ones(D_IN, dtype=torch.float32),
+        "mean_out": torch.zeros(D_OUT, dtype=torch.float32),
+        "std_out": torch.ones(D_OUT, dtype=torch.float32),
+        "sink": torch.zeros(D_OUT, dtype=torch.float32),
+    }}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save_file(
+        tensors,
+        str(path),
+        metadata={{
+            "format": "potatoforge_moss_encoder_projection_v1",
+            "d_in": str(D_IN),
+            "d_out": str(D_OUT),
+            "taps": TAPS,
+            "method": "synthetic_smoke",
+            "alignment": "forced_target_seg",
+            "sink_included": "true",
+        }},
+    )
+    print(f"[lora] 合成投影 {{path}} {{path.stat().st_size}} 字节喵", flush=True)
+
+
+def main() -> int:
+    """装依赖、clone、覆盖源码、跑断点单测、跑小样喵。"""
+    _print_env()
+    _run([sys.executable, "-m", "pip", "install", "-q", *RUNTIME_PACKAGES])
+    if TBF16:
+        # GPU 镜像自带 CUDA 13 toolkit 与 CUDA_HOME，首次调用时 JIT 编译 sm_75 kernel喵
+        _run([sys.executable, "-m", "pip", "install", "-q", "turing-bf16"])
+        print("[lora] turing-bf16 已安装喵", flush=True)
+    # Kaggle 镜像自带 torchao 0.10，peft 检测到低于 0.16 会直接抛错；卸掉即走未安装分支喵
+    subprocess.run(
+        [sys.executable, "-m", "pip", "uninstall", "-y", "-q", "torchao"],
+        check=False,
+    )
+    if not (REPO_DIR / "src" / "scripts" / "train_lora.py").is_file():
+        _run(["git", "clone", "--depth", "1", "--branch", "dev", REPO_URL, str(REPO_DIR)])
+    for relative, content in SOURCE_OVERLAY.items():
+        target = REPO_DIR / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    print(f"[lora] overlay={{len(SOURCE_OVERLAY)}} 个文件喵", flush=True)
+    _run(
+        [sys.executable, "-m", "pytest", "-q", "-o", "pythonpath=src",
+         "src/tests/test_train_lora_resume.py",
+         "src/tests/test_lora_tap_grad.py"],
+        cwd=REPO_DIR,
+    )
+
+    if PROJECTION:
+        adapter = Path(PROJECTION)
+        print(f"[lora] 使用挂载投影 {{adapter}}喵", flush=True)
+    else:
+        adapter = Path("/kaggle/working/synth_adapter.safetensors")
+        _write_synthetic_adapter(adapter)
+    moss_dir = Path("/kaggle/working/moss_text_embedder")
+    if not (moss_dir / "transformer" / "model.safetensors").is_file():
+        _run(
+            [sys.executable, str(REPO_DIR / "src" / "scripts" / "fetch_moss_text_embedder.py"),
+             "--output-dir", str(moss_dir)]
+        )
+    prompts = _find_prompts()
+    print(f"[lora] 语料={{prompts}} 教师目录={{moss_dir}}喵", flush=True)
+    os.environ.setdefault("TORCH_DISTRIBUTED_DEBUG", "DETAIL")
+    if CPU_WORLD_SIZE > 1:
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+    train_argv = [
+        "--input-root", "/kaggle/input", "--prompts", str(prompts),
+        "--projection", str(adapter), "--moss-model", str(moss_dir), *TRAIN_ARGS,
+    ]
+    train_script = str(REPO_DIR / "src" / "scripts" / "train_lora.py")
+    if CPU_WORLD_SIZE > 1:
+        _run(
+            [sys.executable, "-m", "torch.distributed.run", "--standalone",
+             "--nproc_per_node", str(CPU_WORLD_SIZE), train_script, *train_argv, "--worker"]
+        )
+    else:
+        _run([sys.executable, "-u", train_script, *train_argv])
+    output = Path(TRAIN_ARGS[TRAIN_ARGS.index("--output-dir") + 1])
+    for name in ("train.log", "projection_lora.safetensors", "text_lora.safetensors",
+                 "merged_comfy.safetensors"):
+        path = output / name
+        print(f"[lora] {{name}} exists={{path.is_file()}} "
+              f"bytes={{path.stat().st_size if path.is_file() else 0}}喵", flush=True)
+    state = Path(TRAIN_ARGS[TRAIN_ARGS.index("--state-dir") + 1])
+    print(f"[lora] state={{sorted(p.name for p in state.glob('*'))}}喵", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def _overlay(root: Path) -> dict[str, str]:
+    """把本机当前实现内嵌进 Kernel，避免依赖远端是否已推送喵。"""
+    files: dict[str, str] = {}
+    for path in sorted((root / "src" / "moss_small_encoder").rglob("*.py")):
+        files[str(path.relative_to(root)).replace("\\", "/")] = path.read_text(encoding="utf-8")
+    for relative in (
+        "src/scripts/train_lora.py",
+        "src/scripts/fetch_moss_text_embedder.py",
+        "src/tests/test_train_lora_resume.py",
+        "src/tests/test_lora_tap_grad.py",
+    ):
+        files[relative] = (root / relative).read_text(encoding="utf-8")
+    return files
+
+
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    """构造推送参数；模型相关项必须显式给出喵。"""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--student", required=True, help="Kernel 内可见的学生目录或 HF ID喵")
+    parser.add_argument("--taps", required=True, help="抽头层，例如 0,-2,-4喵")
+    parser.add_argument("--d-in", type=int, required=True)
+    parser.add_argument("--d-out", type=int, required=True)
+    parser.add_argument("--model-source", action="append", default=[], help="需要挂载的 Kaggle 模型引用，可重复喵")
+    parser.add_argument("--projection", default="", help="Kernel 内可见的初始投影路径；留空则合成喵")
+    parser.add_argument("--student-mount", default="", help="Kernel 内学生目录的挂载路径喵")
+    parser.add_argument("--kernel-slug", default="moss-train-lora")
+    parser.add_argument("--gpu", action="store_true", help="开 GPU；默认 CPU喵")
+    parser.add_argument("--cpu-smoke", action="store_true", help="允许无 CUDA 运行喵")
+    # 默认不限制：省略 --limit 表示全量语料喵；只有显式给正整数才截断喵
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--limit-from", choices=("head", "tail"), default="tail")
+    parser.add_argument("--batch-tokens", type=int, default=2048)
+    parser.add_argument("--max-batch-prompts", type=int, default=64)
+    parser.add_argument("--max-padded-tokens", type=int, default=65536)
+    parser.add_argument("--grad-accum", type=int, default=2)
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--save-every", type=int, default=100)
+    parser.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
+    parser.add_argument(
+        "--tbf16",
+        action="store_true",
+        help="开启 turing-bf16 对拍路径喵",
+    )
+    parser.add_argument("--cpu-world-size", type=int, default=1, help="CPU 用 torchrun 起几个进程喵")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    if args.d_in <= 0 or args.d_out <= 0:
+        parser.error("--d-in 与 --d-out 必须大于 0喵")
+    return args
+
+
+def _train_args(args: argparse.Namespace) -> list[str]:
+    """组装训练参数；批预算、精度与轮数全部来自命令行喵。"""
+    argv = [
+        "--student", args.student_mount or args.student,
+        "--output-dir", "/kaggle/working/lora_run",
+        "--state-dir", "/kaggle/working/lora_state",
+        "--batch-tokens", str(args.batch_tokens),
+        "--max-batch-prompts", str(args.max_batch_prompts),
+        "--max-padded-tokens", str(args.max_padded_tokens),
+        "--grad-accum", str(args.grad_accum),
+        "--epochs", str(args.epochs),
+        "--dtype", args.dtype,
+        "--save-every", str(args.save_every),
+    ]
+    # 只有指定了正数才截断语料，否则交给训练脚本走全量喵
+    if args.limit is not None and args.limit > 0:
+        argv.extend(["--limit-prompts", str(args.limit), "--limit-from", args.limit_from])
+    if args.tbf16:
+        argv.append("--tbf16")
+    if args.cpu_smoke:
+        argv.append("--allow-cpu-smoke")
+    return argv
+
+
+def _current_account() -> str:
+    """从 kaggle CLI 配置读账号，兼容 `- username: x` 前缀喵。"""
+    executable = ROOT / ".venv" / "Scripts" / "kaggle.exe"
+    output = subprocess.run(
+        [str(executable), "config", "view"], capture_output=True, text=True, check=True
+    ).stdout
+    for line in output.splitlines():
+        text = line.strip().lstrip("-").strip()
+        if text.startswith("username"):
+            return text.split(":", 1)[1].strip()
+    raise RuntimeError("kaggle config view 里没有 username喵")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """生成暂存目录并按需推送喵。"""
+    args = _parse_args(argv)
+    account = _current_account()
+    overlay = _overlay(ROOT)
+    runner = RUNNER_TEMPLATE.format(
+        repo_url=PUBLIC_REPO,
+        source_overlay=overlay,
+        runtime_packages=json.dumps(list(RUNTIME_PACKAGES)),
+        train_args=json.dumps(_train_args(args), ensure_ascii=False),
+        d_in=args.d_in,
+        d_out=args.d_out,
+        taps=args.taps,
+        projection=args.projection,
+        cpu_world_size=args.cpu_world_size,
+        tbf16=bool(args.tbf16),
+    )
+    metadata = {
+        "id": f"{account}/{args.kernel_slug}",
+        "title": args.kernel_slug.replace("-", " "),
+        "code_file": "runner.py",
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": True,
+        "enable_gpu": bool(args.gpu),
+        "enable_internet": True,
+        "dataset_sources": [
+            f"{account}/{slug}" for slug in (CORPUS_SLUG, *TEACHER_PARTS, DONE_SLUG)
+        ],
+        "model_sources": list(args.model_source),
+        "competition_sources": [],
+        "kernel_sources": [],
+    }
+    stage = ROOT / "push_kernel" / "lora" / args.kernel_slug
+    stage.mkdir(parents=True, exist_ok=True)
+    (stage / "kernel-metadata.json").write_text(
+        json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    (stage / "runner.py").write_text(runner, encoding="utf-8")
+    print(
+        f"[lora] 暂存 {stage}：overlay={len(overlay)} 文件，"
+        f"datasets={len(metadata['dataset_sources'])}，"
+        f"models={len(metadata['model_sources'])}喵",
+        flush=True,
+    )
+    if args.dry_run:
+        return 0
+    executable = str(ROOT / ".venv" / "Scripts" / "kaggle.exe")
+    return subprocess.run(
+        [executable, "kernels", "push", "-p", str(stage)], check=False
+    ).returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -360,7 +360,7 @@ def test_train_lora_batched_tokens_runs_one_step(tmp_path: Path) -> None:
     assert code == 0
     assert (output / "checkpoint-1.safetensors").is_file()
     assert (output / "projection_lora.safetensors").is_file()
-    assert "step=1 loss=" in (output / "train.log").read_text(encoding="utf-8")
+    assert "loss=" in (output / "train.log").read_text(encoding="utf-8")
 
 
 def test_train_lora_all_linear_targets_run_one_step(tmp_path: Path) -> None:
@@ -632,7 +632,7 @@ def _run_cpu_smoke(
     assert (output / "merged_hf" / "config.json").is_file()
     assert (output / "merged_comfy.safetensors").is_file()
     assert (output / "loss.svg").is_file()
-    assert "step=1 loss=" in (output / "train.log").read_text(encoding="utf-8")
+    assert "loss=" in (output / "train.log").read_text(encoding="utf-8")
     with safe_open(
         str(output / "text_lora.safetensors"),
         framework="pt",
@@ -794,9 +794,11 @@ def test_train_lora_process_resume_runs_step_two_once(tmp_path: Path) -> None:
     assert first.returncode == 0
     assert second.returncode == 0
     log = (output / "train.log").read_text(encoding="utf-8")
-    assert log.count("step=1 loss=") == 1
-    assert log.count("step=2 loss=") == 1
-    assert "step=3 loss=" not in log
+    assert sum(1 for line in log.splitlines() if line.startswith("step=1 ")) == 1
+    assert sum(
+        1 for line in log.splitlines() if line.startswith("step=2 ") and "loss=" in line
+    ) == 1
+    assert not any(line.startswith("step=3 ") for line in log.splitlines())
     assert (output / "checkpoint-2.safetensors").is_file()
     assert (output / "checkpoint-2.pt").is_file()
 
@@ -810,10 +812,38 @@ def test_train_lora_cpu_two_rank_ddp_runs_one_step(tmp_path: Path) -> None:
     result = _run_cpu_training_process(script, args, workers=2)
     assert result.returncode == 0
     log = (output / "train.log").read_text(encoding="utf-8")
-    assert log.count("step=1 loss=") == 1
+    assert sum(1 for line in log.splitlines() if line.startswith("step=1 ")) == 1
     assert "world_size=2" in log
     assert (output / "checkpoint-1.safetensors").is_file()
     assert (output / "projection_lora.safetensors").is_file()
+
+
+def test_train_lora_cpu_two_rank_batched_splits_steps_evenly(
+    tmp_path: Path,
+) -> None:
+    """两卡批量路径每步批次数相等，两个 rank 都推进且只记一个全局 step喵。"""
+    args, output, _, _ = _cpu_smoke_fixture(
+        tmp_path, "same_token", _write_tiny_student
+    )
+    script = Path(__file__).resolve().parents[1] / "scripts" / "train_lora.py"
+    result = _run_cpu_training_process(
+        script,
+        [
+            *args,
+            "--batch-tokens",
+            "64",
+            "--max-batch-prompts",
+            "8",
+            "--max-padded-tokens",
+            "512",
+        ],
+        workers=2,
+    )
+    assert result.returncode == 0
+    log = (output / "train.log").read_text(encoding="utf-8")
+    assert "per_step=2" in log
+    assert sum(1 for line in log.splitlines() if line.startswith("step=1 ")) == 1
+    assert "world_size=2" in log
 
 
 @pytest.mark.parametrize(
@@ -991,7 +1021,7 @@ def test_train_projection_resumes_completed_checkpoint_without_reloading_student
     pointer = json.loads(
         (state_dir / "rank-0.json").read_text(encoding="utf-8")
     )
-    assert pointer["next_batch"] == 1
+    assert pointer["completed_rounds"] == 1
     assert (state_dir / pointer["accumulator"]).is_file()
 
     def fail_student(*args, **kwargs):
@@ -1065,5 +1095,5 @@ def test_train_projection_cpu_two_rank_ddp_reduces_all_prompts(
         pointer = json.loads(
             (state_dir / f"rank-{rank}.json").read_text(encoding="utf-8")
         )
-        assert pointer["next_batch"] == 1
+        assert pointer["completed_rounds"] == 1
         assert (state_dir / pointer["accumulator"]).is_file()

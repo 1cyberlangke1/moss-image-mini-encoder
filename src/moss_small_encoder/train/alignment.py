@@ -78,6 +78,45 @@ def plan_prompt_batches(
     return batches
 
 
+def weighted_blocks(
+    weights: Sequence[float], total: int
+) -> list[tuple[int, int]]:
+    """按权重把 total 个连续任务切成互不重叠的块，一个块给一个 rank喵。
+
+    输入:
+        weights: 每个 rank 的期望份额权重，非负，至少一个大于 0。
+        total: 要分配的任务总数，按输入顺序编号 0..total-1。
+    输出:
+        长度 len(weights) 的 `(start, stop)` 列表，块首尾相接覆盖 0..total，
+        同一组输入在任何 rank 上结果完全一致喵。
+    预期:
+        用最大余数法分配整数份额。每个 rank 只读自己那段连续区间，
+        避免两个进程在同一个大文件上交替抢占同一份页缓存喵。
+    """
+    count = len(weights)
+    if total <= 0 or count <= 0:
+        return []
+    table = [max(float(value), 0.0) for value in weights]
+    if sum(table) <= 0.0:
+        table = [1.0] * count
+    unit = sum(table)
+    exact = [total * value / unit for value in table]
+    shares = [int(value) for value in exact]
+    remainder = total - sum(shares)
+    order = sorted(
+        range(count),
+        key=lambda index: (-(exact[index] - shares[index]), index),
+    )
+    for index in order[:remainder]:
+        shares[index] += 1
+    blocks: list[tuple[int, int]] = []
+    cursor = 0
+    for share in shares:
+        blocks.append((cursor, cursor + share))
+        cursor += share
+    return blocks
+
+
 def pair_prompt_indices(prompt_count: int) -> list[list[int]]:
     """按双卡每 rank 一条 prompt 配成全局对，奇数尾项重复自身喵。"""
     if prompt_count <= 0:

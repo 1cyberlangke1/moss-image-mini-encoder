@@ -75,12 +75,54 @@ REPO_DIR = Path("/kaggle/working/moss-image-mini-encoder")
 PROJECTION_ARGS = json.loads({projection_args!r})
 SOURCE_OVERLAY = {source_overlay!r}
 RUNTIME_PACKAGES = json.loads({runtime_packages!r})
+CPU_WORLD_SIZE = {cpu_world_size!r}
 
 
 def _run(command: list[str]) -> None:
     """执行子进程并把命令打到日志，失败时抛出喵。"""
     print("[train] $", " ".join(command), flush=True)
     subprocess.run(command, check=True)
+
+
+def _print_env() -> None:
+    """打印一次系统环境底稿：任何 GPU 脚本开头都要留这一份喵。
+
+    输入: 无。
+    输出: 标准输出若干行。
+    预期: 解释器、torch 与 CUDA 构建版本、每张卡的算力与显存、关键包版本、驱动与 nvcc 版本喵。
+    """
+    import torch
+
+    print("=" * 20, "ENV", "=" * 20, flush=True)
+    print("python", sys.version.split()[0], flush=True)
+    print("torch", torch.__version__, "cuda_build", torch.version.cuda, flush=True)
+    print(
+        "cuda_available", torch.cuda.is_available(),
+        "devices", torch.cuda.device_count(), flush=True,
+    )
+    for index in range(torch.cuda.device_count()):
+        props = torch.cuda.get_device_properties(index)
+        print(
+            f"gpu{{index}} {{props.name}} cap{{props.major}}.{{props.minor}} "
+            f"{{props.total_memory / 2**30:.2f}}GiB", flush=True,
+        )
+    for module in ("transformers", "tokenizers", "safetensors", "tbf16"):
+        try:
+            print(module, __import__(module).__version__, flush=True)
+        except Exception:
+            print(module, "absent", flush=True)
+    for command in (
+        ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
+        ["nvcc", "--version"],
+    ):
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            lines = ((result.stdout or "") + (result.stderr or "")).strip().splitlines()
+            head = lines[-1] if command[0] == "nvcc" and lines else (lines[0] if lines else "empty")
+            print(command[0], "|", head, flush=True)
+        except Exception as error:  # noqa: BLE001 - 环境打印失败不能中断训练
+            print(command[0], "failed", type(error).__name__, flush=True)
+    print("=" * 45, flush=True)
 
 
 def _resolve_student(source: str) -> str:
@@ -116,6 +158,9 @@ def _resolve_student(source: str) -> str:
 
 def main() -> int:
     """安装依赖、clone 仓库并调用闭式投影拟合喵。"""
+    _print_env()
+    if CPU_WORLD_SIZE > 1:
+        os.environ.setdefault("PROJECTION_NPROC", str(CPU_WORLD_SIZE))
     _run([sys.executable, "-m", "pip", "install", "-q", *RUNTIME_PACKAGES])
     if not (REPO_DIR / "src" / "scripts" / "train_projection.py").is_file():
         _run(
@@ -176,9 +221,11 @@ def main() -> int:
         "--max-batch-prompts", str(PROJECTION_ARGS["max_batch_prompts"]),
         "--max-padded-tokens", str(PROJECTION_ARGS["max_padded_tokens"]),
         "--checkpoint-every", str(PROJECTION_ARGS["checkpoint_every"]),
+        "--round-batches", str(PROJECTION_ARGS.get("round_batches", 400)),
     ]
     if PROJECTION_ARGS.get("limit_prompts") is not None:
         argv += ["--limit-prompts", str(PROJECTION_ARGS["limit_prompts"])]
+        argv += ["--limit-from", str(PROJECTION_ARGS.get("limit_from", "head"))]
     if PROJECTION_ARGS.get("auto_batch"):
         argv += [
             "--auto-batch",
@@ -403,6 +450,9 @@ def render_runner(
     state_upload_every: int = 2,
     source_overlay: dict[str, str] | None = None,
     repo_url: str = PUBLIC_REPO,
+    cpu_world_size: int = 0,
+    round_batches: int = 400,
+    limit_from: str = "head",
 ) -> str:
     """生成自包含 Kernel 脚本，账号与挂载清单都不进脚本喵。
 
@@ -428,6 +478,8 @@ def render_runner(
             "limit_prompts": limit_prompts,
             "state_dataset": state_dataset,
             "state_upload_every": state_upload_every,
+            "round_batches": int(round_batches),
+            "limit_from": str(limit_from),
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -437,6 +489,7 @@ def render_runner(
         projection_args=projection_args,
         source_overlay=dict(source_overlay or {}),
         runtime_packages=json.dumps(list(runtime_packages), ensure_ascii=False),
+        cpu_world_size=int(cpu_world_size),
     )
 
 
@@ -499,7 +552,11 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         help="每批补齐后 token 上限；0 表示 max-batch-tokens 的两倍喵",
     )
     parser.add_argument("--checkpoint-every", type=int, default=100)
+    parser.add_argument("--round-batches", type=int, default=400)
     parser.add_argument("--limit-prompts", type=int)
+    parser.add_argument(
+        "--limit-from", choices=("head", "tail"), default="head"
+    )
     parser.add_argument(
         "--auto-batch",
         action="store_true",
@@ -582,6 +639,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_batch_prompts=args.max_batch_prompts,
         checkpoint_every=args.checkpoint_every,
         limit_prompts=args.limit_prompts,
+        limit_from=args.limit_from,
         runtime_packages=packages,
         dtype=args.dtype,
         max_padded_tokens=args.max_padded_tokens,
@@ -590,6 +648,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         state_dataset=args.state_dataset,
         state_upload_every=args.state_upload_every,
         source_overlay=collect_source_overlay(ROOT),
+        cpu_world_size=(0 if not args.cpu else 2),
+        round_batches=args.round_batches,
     )
     stage = stage_kernel(STAGE, metadata, runner)
     print(f"[push] account={account}喵")

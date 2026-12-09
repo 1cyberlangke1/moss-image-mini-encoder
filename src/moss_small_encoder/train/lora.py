@@ -264,6 +264,12 @@ class FunctionalStudentModel(torch.nn.Module):
         if missing:
             raise RuntimeError(f"没有捕获到 taps {missing}喵")
         features = torch.cat([captured[tap] for tap in self.taps], dim=-1)
+        # 训练态下 tap 必须带梯度，否则主干 LoRA 收不到梯度，DDP 只会报「参数未参与 loss」喵
+        if self.training and torch.is_grad_enabled() and not features.requires_grad:
+            raise RuntimeError(
+                "tap 特征不带梯度：checkpointing 把首次前向放进了 no_grad，"
+                "主干 LoRA 无法训练喵"
+            )
         if alignments is not None:
             if donor_lengths is None:
                 raise ValueError("批量对齐需要 donor_lengths喵")

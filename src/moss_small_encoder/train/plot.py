@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 TRAIN_RE = re.compile(
-    r"(?<![_A-Za-z])step=(\d+)\s+loss=([0-9.eE+-]+)"
+    r"(?<![_A-Za-z])step=(\d+)\b.*?\bloss=([0-9.eE+-]+)"
     r"(?:\s+cosine=([0-9.eE+-]+))?"
 )
 
