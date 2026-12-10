@@ -242,29 +242,47 @@ def _iter_bounded_batches(
         elements_budget: 每批 `条数 × 头数 × 宽度²` 的元素上限。
         log: 可选回调，签名 `(条数, 宽度, 元素数)`，超限时调用。
     输出:
-        六元组流，顺序与输入一致，单批不会比输入批更大。
+        九元组流：批下标、对齐、教师长度、ids、mask、学生长度、
+        原始批序号、教师行起点、教师行终点，顺序与输入一致。
     预期:
         宽度取学生强制分段后的真实长度，不是教师 token 数；学生词表更小会把
         同一段文本切成更多 token，只看教师长度会估小，平方之后偏差放大，
-        所以这里按准备好的张量实测宽度再钳一次，超限批对半拆并复用对齐结果喵。
+        所以这里按准备好的张量实测宽度再钳一次，超限批对半拆并复用对齐结果。
+        教师行区间由每条 prompt 的教师长度累加得到，拆批后仍能对上原块喵。
     """
-    for batch, alignments, expected, _ids, _mask, _lengths in items:
-        stack = [(batch, alignments, expected)]
+    for item_index, (batch, alignments, expected, _ids, _mask, _lengths) in enumerate(
+        items
+    ):
+        offsets = [0]
+        for value in expected:
+            offsets.append(offsets[-1] + int(value))
+        stack = [(0, len(batch))]
         while stack:
-            group, group_alignments, group_expected = stack.pop()
+            low, high = stack.pop()
+            count = high - low
             ids, mask, lengths = _pad_alignment_ids(
-                group_alignments, pad_id, torch.device("cpu")
+                alignments[low:high], pad_id, torch.device("cpu")
             )
             width = int(ids.shape[1])
-            elements = len(group) * int(heads) * width * width
-            if elements <= elements_budget or len(group) <= 1:
-                yield group, group_alignments, group_expected, ids, mask, lengths
+            elements = count * int(heads) * width * width
+            if elements <= elements_budget or count <= 1:
+                yield (
+                    batch[low:high],
+                    alignments[low:high],
+                    expected[low:high],
+                    ids,
+                    mask,
+                    lengths,
+                    item_index,
+                    offsets[low],
+                    offsets[high],
+                )
                 continue
             if log is not None:
-                log(len(group), width, elements)
-            middle = len(group) // 2
-            stack.append((group[middle:], group_alignments[middle:], group_expected[middle:]))
-            stack.append((group[:middle], group_alignments[:middle], group_expected[:middle]))
+                log(count, width, elements)
+            middle = (low + high) // 2
+            stack.append((middle, high))
+            stack.append((low, middle))
 
 
 def choose_batch_budget(
@@ -1171,6 +1189,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     log=_report_split,
                 )
                 try:
+                    teacher_block = None
+                    current_block = -1
                     for item in prepared:
                         (
                             batch,
@@ -1179,13 +1199,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                             input_ids_cpu,
                             attention_mask_cpu,
                             donor_lengths,
+                            teacher_block_index,
+                            teacher_low,
+                            teacher_high,
                         ) = item
+                        if teacher_block_index != current_block:
+                            teacher_block = next(teacher_reader)
+                            current_block = teacher_block_index
                         input_ids = input_ids_cpu.to(device)
                         attention_mask = attention_mask_cpu.to(device)
                         with torch.inference_mode():
                             hidden = student.hidden(input_ids, attention_mask, taps)
                             aligned = _align_batch(hidden, alignments, donor_lengths)
-                        y = next(teacher_reader)
+                        y = teacher_block[teacher_low:teacher_high]
                         teacher = torch.from_numpy(y).to(
                             device=device, dtype=torch.float32
                         )
