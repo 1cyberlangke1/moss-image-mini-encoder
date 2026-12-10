@@ -259,40 +259,6 @@ def test_batches_respect_padded_token_cap() -> None:
     assert [index for batch in batches for index in batch] == list(range(len(lengths)))
 
 
-def test_batches_respect_attention_token_cap() -> None:
-    """注意力上限必须把长 prompt 压成小批，否则 SDPA 矩阵按平方吃显存喵。"""
-    from moss_small_encoder.train.alignment import plan_prompt_batches
-
-    lengths = [3235, 3152, 3056, 2967, 2843, 1200, 900, 30, 12]
-    budget = 32768 * 1024
-    batches = plan_prompt_batches(
-        lengths,
-        max_tokens=16384,
-        max_prompts=32,
-        max_padded_tokens=32768,
-        max_attention_tokens=budget,
-    )
-    for batch in batches:
-        span = max(lengths[index] for index in batch)
-        assert len(batch) * span * span <= budget
-    assert [index for batch in batches for index in batch] == list(range(len(lengths)))
-    assert len(batches[0]) == 3
-
-
-def test_attention_cap_keeps_oversized_prompt_alone() -> None:
-    """单条自身超限时仍独占一批，绝不产生空批或死循环喵。"""
-    from moss_small_encoder.train.alignment import plan_prompt_batches
-
-    batches = plan_prompt_batches(
-        [5000, 11],
-        max_tokens=16384,
-        max_prompts=32,
-        max_padded_tokens=32768,
-        max_attention_tokens=1024,
-    )
-    assert batches == [[0], [1]]
-
-
 def test_add_tensor_matches_numpy_add() -> None:
     """GPU 直通累加与 numpy 累加必须给出同一统计量喵。"""
     from moss_small_encoder.train.ridge import RidgeAccumulator

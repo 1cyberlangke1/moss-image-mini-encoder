@@ -197,21 +197,74 @@ def _iter_prepared_batches(
 
 BATCH_CANDIDATES = (32768, 40960, 49152, 57344, 65536)
 
-ATTENTION_SPAN = 1024
+MAX_ATTENTION_ELEMENTS = 268_435_456
 
 
-def attention_token_budget(max_padded_tokens: int) -> int:
-    """把补齐预算换算成注意力预算喵。
+MAX_ATTENTION_ELEMENTS = 268_435_456
+
+
+def attention_heads(student) -> int:
+    """取学生主干的查询头数，取不到就按 32 保守估计喵。
 
     输入:
-        max_padded_tokens: 每批 `条数 × 最长` 的上限。
+        student: `QwenStudent` 或 `AutoStudent` 实例。
     输出:
-        `条数 × 最长²` 的上限，等于 `max_padded_tokens × ATTENTION_SPAN`。
+        注意力头数，恒为正整数。
     预期:
-        注意力矩阵随序列长度平方膨胀，只钳 `条数 × 最长` 挡不住显存爆炸，
-        这里等价于要求「平均每条 prompt 不超过 ATTENTION_SPAN 那么长」喵。
+        注意力矩阵元素数是 `条数 × 头数 × 长度²`，头数只进乘法，
+        取大一点只会让批更小，不会让显存估算偏小喵。
     """
-    return max(1, int(max_padded_tokens)) * ATTENTION_SPAN
+    for name in ("model", "encoder"):
+        holder = getattr(student, name, None)
+        config = getattr(holder, "config", None)
+        if config is None:
+            continue
+        for field in ("num_attention_heads", "num_key_value_heads"):
+            value = getattr(config, field, None)
+            if isinstance(value, int) and value > 0:
+                return value
+    return 32
+
+
+def _iter_bounded_batches(
+    items,
+    pad_id: int,
+    heads: int,
+    elements_budget: int,
+    log=None,
+):
+    """按真实学生宽度拆批，直到注意力张量不超预算喵。
+
+    输入:
+        items: `_iter_prepared_batches` 产出的六元组流，对齐结果已建好。
+        pad_id: 学生 padding id。
+        heads: 注意力头数。
+        elements_budget: 每批 `条数 × 头数 × 宽度²` 的元素上限。
+        log: 可选回调，签名 `(条数, 宽度, 元素数)`，超限时调用。
+    输出:
+        六元组流，顺序与输入一致，单批不会比输入批更大。
+    预期:
+        宽度取学生强制分段后的真实长度，不是教师 token 数；学生词表更小会把
+        同一段文本切成更多 token，只看教师长度会估小，平方之后偏差放大，
+        所以这里按准备好的张量实测宽度再钳一次，超限批对半拆并复用对齐结果喵。
+    """
+    for batch, alignments, expected, _ids, _mask, _lengths in items:
+        stack = [(batch, alignments, expected)]
+        while stack:
+            group, group_alignments, group_expected = stack.pop()
+            ids, mask, lengths = _pad_alignment_ids(
+                group_alignments, pad_id, torch.device("cpu")
+            )
+            width = int(ids.shape[1])
+            elements = len(group) * int(heads) * width * width
+            if elements <= elements_budget or len(group) <= 1:
+                yield group, group_alignments, group_expected, ids, mask, lengths
+                continue
+            if log is not None:
+                log(len(group), width, elements)
+            middle = len(group) // 2
+            stack.append((group[middle:], group_alignments[middle:], group_expected[middle:]))
+            stack.append((group[:middle], group_alignments[:middle], group_expected[:middle]))
 
 
 def choose_batch_budget(
@@ -319,7 +372,6 @@ def _probe_batch_budget(
                 max_tokens=candidate,
                 max_prompts=args.max_batch_prompts,
                 max_padded_tokens=2 * candidate,
-                max_attention_tokens=attention_token_budget(2 * candidate),
             )
             if not plan:
                 continue
@@ -960,7 +1012,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"[projection] rank{rank}/{world_size} alignment={alignment_mode} "
             f"taps={taps} dtype={args.dtype} "
             f"补齐上限={args.max_padded_tokens} "
-            f"注意力上限={attention_token_budget(args.max_padded_tokens)} "
             f"threads={torch.get_num_threads()}喵",
             flush=True,
         )
@@ -1032,7 +1083,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_tokens=args.max_batch_tokens,
             max_prompts=args.max_batch_prompts,
             max_padded_tokens=args.max_padded_tokens,
-            max_attention_tokens=attention_token_budget(args.max_padded_tokens),
         )
         state_identity = _projection_state_identity(
             cache.corpus_fingerprint,
@@ -1071,6 +1121,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
+        attention_heads_count = attention_heads(student) if student is not None else 32
+
+        def _report_split(size: int, width: int, elements: int) -> None:
+            """打印拆批证据：真实宽度、元素数、预算喵。"""
+            print(
+                f"[projection] rank{rank}/{world_size} 拆批："
+                f"{size} 条 × {width} token × {attention_heads_count} 头"
+                f" = {elements:,} 元素超预算 {MAX_ATTENTION_ELEMENTS:,}，对半拆喵",
+                flush=True,
+            )
         forced_cache: dict[int, list[int]] = {}
         weights = [1.0] * world_size
         started = time.perf_counter()
@@ -1094,15 +1154,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 teacher_reader = _iter_teacher_reads(
                     cache, mine, drop_first=False, offset=prompt_offset
                 )
-                prepared = _iter_prepared_batches(
-                    mine,
-                    wrapped_texts,
-                    donor_tokenizer,
-                    target_tokenizer,
-                    alignment_mode,
-                    forced_cache,
+                prepared = _iter_bounded_batches(
+                    _iter_prepared_batches(
+                        mine,
+                        wrapped_texts,
+                        donor_tokenizer,
+                        target_tokenizer,
+                        alignment_mode,
+                        forced_cache,
+                        donor_pad_id,
+                        lengths,
+                    ),
                     donor_pad_id,
-                    lengths,
+                    attention_heads_count,
+                    MAX_ATTENTION_ELEMENTS,
+                    log=_report_split,
                 )
                 try:
                     for item in prepared:
