@@ -56,24 +56,38 @@ class AffineProjection(torch.nn.Module):
 
 
 def _find_layers_and_norm(model: torch.nn.Module):
-    """定位常见 HuggingFace 主干中的 layers 与 final norm喵。"""
+    """定位常见 HuggingFace 主干中的 layers 与 final norm喵。
+
+    输入:
+        model: 原始主干或 PEFT 包装后的模型。
+    输出:
+        `(layers, norm)`，前者是 `ModuleList`，后者是最后一层归一化模块。
+    预期:
+        不同家族的末层归一化名字不同（Llama 叫 `norm`，LFM2 叫 `embedding_norm`），
+        这里逐个名字尝试，避免只认一种写法导致 tap hook 装不上喵。
+    """
     candidates = [model]
     if hasattr(model, "model"):
         candidates.append(model.model)
     if hasattr(model, "base_model") and hasattr(model.base_model, "model"):
         candidates.append(model.base_model.model)
+    norm_names = ("norm", "embedding_norm", "final_norm", "ln_f")
     for candidate in candidates:
         layers = getattr(candidate, "layers", None)
-        norm = getattr(candidate, "norm", None)
-        if layers is not None and norm is not None:
-            return layers, norm
+        if layers is None:
+            continue
+        for name in norm_names:
+            norm = getattr(candidate, name, None)
+            if isinstance(norm, torch.nn.Module):
+                return layers, norm
     for module in model.modules():
         layers = getattr(module, "layers", None)
-        norm = getattr(module, "norm", None)
-        if isinstance(layers, torch.nn.ModuleList) and isinstance(
-            norm, torch.nn.Module
-        ):
-            return layers, norm
+        if not isinstance(layers, torch.nn.ModuleList):
+            continue
+        for name in norm_names:
+            norm = getattr(module, name, None)
+            if isinstance(norm, torch.nn.Module):
+                return layers, norm
     raise ValueError("无法从模型定位 layers/norm，tap hooks 无法安装喵")
 
 
@@ -117,6 +131,38 @@ def capture_taps(
     finally:
         for handle in handles:
             handle.remove()
+
+
+def enable_block_checkpointing(module: torch.nn.Module, attribute: str = "blocks") -> int:
+    """给文本嵌入器的每个 block 套上激活检查点喵。
+
+    输入:
+        module: MOSS 文本嵌入器（`_TextProjection`），其 `blocks` 是 `ModuleList`。
+        attribute: block 列表所在的属性名。
+    输出:
+        被包装的 block 数量；结构不符时返回 0。
+    预期:
+        训练态下前向不再保留每层激活，反向按需重算，峰值显存按层数下降；
+        推理态（`torch.no_grad()` 里）直接走原实现，避免无意义的重算开销喵。
+    """
+    from torch.utils.checkpoint import checkpoint
+
+    blocks = getattr(module, attribute, None)
+    if not isinstance(blocks, torch.nn.ModuleList):
+        return 0
+    wrapped_count = 0
+    for block in blocks:
+        original = block.forward
+
+        def wrapped(*args, _fn=original, **kwargs):
+            """按是否需要梯度决定是否走检查点喵。"""
+            if not torch.is_grad_enabled():
+                return _fn(*args, **kwargs)
+            return checkpoint(_fn, *args, use_reentrant=False, **kwargs)
+
+        block.forward = wrapped
+        wrapped_count += 1
+    return wrapped_count
 
 
 def functional_projection_loss(

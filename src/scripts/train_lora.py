@@ -43,6 +43,7 @@ from moss_small_encoder.train.cross_alignment import (
 )
 from moss_small_encoder.train.lora import (
     FunctionalStudentModel,
+    enable_block_checkpointing,
     export_merged_weights,
     export_text_lora,
     functional_projection_loss,
@@ -337,6 +338,44 @@ def _pad_batches_to_multiple(
     for _ in range(duplicated):
         table.append(list(table[-1]))
     return table, duplicated
+
+
+def _clamp_groups_by_attention(
+    groups: list[list[int]],
+    lengths,
+    *,
+    expansion: float = 1.3,
+    heads: int = 24,
+    budget: int = 268_435_456,
+) -> list[list[int]]:
+    """按学生真实宽度估算，把超注意力预算的批对半拆喵。
+
+    输入:
+        groups: `plan_prompt_batches` 产出的批列表。
+        lengths: 每条 prompt 的教师 token 数。
+        expansion: 教师长度到学生强制分段长度的放大系数，实测约 1.24~1.3。
+        heads: MOSS 文本嵌入器的头数，注意力元素数是 `条数 × 头数 × 宽度²`。
+        budget: 每批注意力元素上限。
+    输出:
+        拆完后的批列表，顺序不变，单条自身超限时仍独占一批。
+    预期:
+        切批原本只看教师 token 预算，学生词表更小会把序列拉长，平方之后超预算；
+        这里按估算宽度再钳一次，挡住长提示词把显存顶爆喵。
+    """
+    result: list[list[int]] = []
+    stack = [list(group) for group in reversed(groups)]
+    while stack:
+        group = stack.pop()
+        span = max(int(lengths[index]) for index in group)
+        estimate = span * expansion
+        elements = len(group) * heads * estimate * estimate
+        if elements <= budget or len(group) <= 1:
+            result.append(group)
+            continue
+        middle = len(group) // 2
+        stack.append(group[middle:])
+        stack.append(group[:middle])
+    return result
 
 
 def _prompt_pairs(prompt_count: int, world_size: int) -> list[list[int]]:
@@ -790,6 +829,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_prompts=args.max_batch_prompts,
                 max_padded_tokens=args.max_padded_tokens,
             )
+            planned = _clamp_groups_by_attention(planned, lengths)
             batched_groups, duplicated = _pad_batches_to_multiple(planned, per_step)
             costs = _batch_costs(batched_groups, lengths)
             steps_per_epoch = max(1, len(batched_groups) // per_step)
@@ -858,6 +898,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         ddp_model.train()
         text_embedder.eval()
+        checkpoints = enable_block_checkpointing(text_embedder)
+        if rank == 0 and checkpoints:
+            print(
+                f"[lora] 文本嵌入器激活检查点 {checkpoints} 个 block喵",
+                flush=True,
+            )
         start_epoch = min(epochs, step // steps_per_epoch)
         skip_groups = step % steps_per_epoch if start_epoch < epochs else 0
         for epoch in range(start_epoch, epochs):

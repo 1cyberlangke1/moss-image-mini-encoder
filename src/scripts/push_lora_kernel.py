@@ -248,6 +248,14 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--save-every", type=int, default=100)
+    parser.add_argument(
+        "--lora-target-modules",
+        default="",
+        help="LoRA 目标模块后缀，逗号分隔；留空用 train_lora 默认列表喵",
+    )
+    parser.add_argument("--max-steps", type=int, default=0, help="只跑这么多步就停喵")
+    parser.add_argument("--rank", type=int, default=32)
+    parser.add_argument("--alpha", type=int, default=32)
     parser.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
     parser.add_argument("--cpu-world-size", type=int, default=1, help="CPU 用 torchrun 起几个进程喵")
     parser.add_argument("--dry-run", action="store_true")
@@ -274,6 +282,11 @@ def _train_args(args: argparse.Namespace) -> list[str]:
     # 只有指定了正数才截断语料，否则交给训练脚本走全量喵
     if args.limit is not None and args.limit > 0:
         argv.extend(["--limit-prompts", str(args.limit), "--limit-from", args.limit_from])
+    if args.lora_target_modules:
+        argv.extend(["--lora-target-modules", args.lora_target_modules])
+    if args.max_steps > 0:
+        argv.extend(["--max-steps", str(args.max_steps)])
+    argv.extend(["--rank", str(args.rank), "--alpha", str(args.alpha)])
     if args.cpu_smoke:
         argv.append("--allow-cpu-smoke")
     return argv
