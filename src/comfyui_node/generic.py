@@ -142,6 +142,27 @@ def _text_backbone(model: torch.nn.Module) -> torch.nn.Module:
     raise ValueError("模型里找不到带 layers 的文本主干喵")
 
 
+def load_grid_tokenizer(source: str | Path):
+    """按教师词表路径加载分词器，文件与目录都能吃喵。
+
+    输入:
+        source: `tokenizer.json` 文件路径，或含 `tokenizer_config.json` 的目录。
+    输出:
+        fast tokenizer，供 forced 对齐按教师 token 切段使用。
+    预期:
+        传文件时用 `PreTrainedTokenizerFast` 直接读，不碰父目录的 `config.json`；
+        传目录时退回 `AutoTokenizer`，兼容完整 HF 目录喵。
+    """
+    path = Path(str(source))
+    if path.is_file():
+        from transformers import PreTrainedTokenizerFast
+
+        return PreTrainedTokenizerFast(tokenizer_file=str(path))
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(str(path), use_fast=True)
+
+
 class GenericHFEncoder:
     """按目录装载任意 HF 文本主干，并把隐状态投影成 4096 维条件喵。
 
@@ -190,12 +211,7 @@ class GenericHFEncoder:
         self._forced_cache: dict[int, list[int]] = {}
         if grid_tokenizer:
             grid_source = Path(str(grid_tokenizer))
-            if grid_source.is_file():
-                # from_pretrained 只接受目录或仓库名，传 .json 文件会被当成仓库 id 报错喵
-                grid_source = grid_source.parent
-            self.grid_tokenizer = AutoTokenizer.from_pretrained(
-                str(grid_source), use_fast=True
-            )
+            self.grid_tokenizer = load_grid_tokenizer(grid_source)
             self._forced = _forced_helpers()
             if self._forced is None:
                 raise RuntimeError("找不到 forced 对齐实现，无法按教师网格编码喵")

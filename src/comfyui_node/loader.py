@@ -65,35 +65,85 @@ def _clip_types() -> list[str]:
     return list(dict.fromkeys(["moss_image", *result]))
 
 
-def _grid_choices() -> list[str]:
-    """列出可当教师网格的 `tokenizer.json` 喵。
+def _builtin_qwen35_tokenizer() -> Path | None:
+    """返回 ComfyUI 自带的 Qwen3.5 分词器目录喵。
 
-    输入：无。
-    输出：`none` 加上仓库 `models/*/tokenizer.json` 与 `text_encoders` 子目录里的同名文件。
-    预期：缺失时安静跳过；这些文件定义 MOSS 的 token 网格，不是学生自己的分词喵。
+    输入：无，按 `comfy` 包的安装位置找 `text_encoders/qwen35_tokenizer`。
+    输出：目录路径；找不到时返回 None。
+    预期：这份随 ComfyUI 发货，`vocab.json` 与教师词表逐 id 一致（248,044 条），
+          所以用户不需要另外下载或放置任何文件喵。
     """
-    roots: list[Path] = [REPO_MODELS_DIR]
-    try:
-        roots.extend(Path(path) for path in folder_paths.get_folder_paths("text_encoders"))
-    except Exception:  # noqa: BLE001 - 注册阶段异常不该拖垮 ComfyUI
-        pass
+    import importlib.util
 
-    found: list[str] = []
-    seen: set[str] = set()
-    for root in roots:
+    spec = importlib.util.find_spec("comfy")
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    for root in spec.submodule_search_locations:
+        candidate = Path(root) / "text_encoders" / "qwen35_tokenizer"
+        if (candidate / "vocab.json").is_file() and (candidate / "merges.txt").is_file():
+            return candidate
+    return None
+
+
+def _teacher_grid_tokenizer() -> str | None:
+    """返回教师 token 网格用的分词器路径喵。
+
+    输入：无，按优先级找本地已有的教师分词。
+    输出：文件或目录的路径字符串；全都不存在时返回 None。
+    预期：优先用 ComfyUI 自带的 `qwen35_tokenizer`，其次适配器同级目录，
+          最后才是仓库里的备份，用户不需要手动装任何东西喵。
+    """
+    override = os.environ.get("MOSS_GRID_TOKENIZER")
+    if override and Path(override).exists():
+        return str(override)
+    builtin = _builtin_qwen35_tokenizer()
+    if builtin is not None:
+        return str(builtin)
+    candidates: list[Path] = []
+    for folder in (ADAPTER_FOLDER, "text_encoders"):
         try:
-            children = sorted(root.iterdir())
-        except OSError:
-            continue
-        for child in children:
-            candidate = child / "tokenizer.json" if child.is_dir() else None
-            if candidate is None or not candidate.is_file():
+            roots = [Path(path) for path in folder_paths.get_folder_paths(folder)]
+        except Exception:  # noqa: BLE001 - 注册阶段异常不该拖垮加载
+            roots = []
+        for root in roots:
+            candidates.append(root / "tokenizer.json")
+            if not root.is_dir():
                 continue
-            key = str(candidate.resolve())
-            if key not in seen:
-                seen.add(key)
-                found.append(key)
-    return [NONE, *found]
+            try:
+                children = sorted(root.iterdir())
+            except OSError:
+                continue
+            for child in children:
+                if child.is_dir():
+                    candidates.append(child / "tokenizer.json")
+    candidates.extend(
+        [
+            REPO_MODELS_DIR / "tokenizer" / "tokenizer.json",
+            REPO_MODELS_DIR / "qwen3.5-0.8b" / "tokenizer.json",
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _model_choices() -> list[str]:
+    """列出可加载的学生模型：权件文件名与本地模型目录各占一项喵。
+
+    输入：无，扫描 `text_encoders` 搜索路径与仓库 `models/`。
+    输出：文件名与目录绝对路径混合的列表。
+    预期：`clip_name` 一个框既能选 ComfyUI 原生支持的权重文件，
+          也能选 LFM2 / Gemma 这种目录模型，不再需要第二个 `student` 框喵。
+    """
+    names = [str(name) for name in folder_paths.get_filename_list("text_encoders")]
+    seen = set(names)
+    for choice in _student_choices():
+        if choice == NONE or choice in seen:
+            continue
+        seen.add(choice)
+        names.append(choice)
+    return names or [NONE]
 
 
 class MossCLIPLoader:
@@ -104,37 +154,25 @@ class MossCLIPLoader:
         return {
             "required": {
                 "clip_name": (
-                    folder_paths.get_filename_list("text_encoders"),
-                    {"tooltip": "Qwen3.5 学生权重（0.8B / 2B / 4B），9B 请用官方 CLIPLoader"},
+                    _model_choices(),
+                    {
+                        "tooltip": "学生模型：可选手权重文件（Qwen3.5 0.8B/2B/4B），也可选仓库 models/ 下的模型目录（LFM2 / Gemma）；目录会走通用装载喵",
+                    },
                 ),
                 "type": (
                     _clip_types(),
-                    {"tooltip": "选择 ComfyUI 支持的学生文本编码器类型"},
+                    {"tooltip": "选文件时用这个类型；选目录时该字段被忽略喵"},
                 ),
                 "adapter": (_adapter_choices(), {"tooltip": "选 none 表示不投影，等价于官方用法"}),
             },
             "optional": {
-                "device": (["default", "cpu"], {"advanced": True}),
+                "device": (
+                    ["default", "cpu"],
+                    {"tooltip": "default 用显卡；cpu 把文本编码器放内存喵"},
+                ),
                 "lora": (
                     lora_choices(),
-                    {
-                        "advanced": True,
-                        "tooltip": "可选文本 LoRA 文件；放在 moss_encoder_loras 目录",
-                    },
-                ),
-                "student": (
-                    _student_choices(),
-                    {
-                        "advanced": True,
-                        "tooltip": "本地 HF 模型目录：选中后走通用 transformers 装载，忽略 clip_name 与 type；选 none 走 ComfyUI 原生加载",
-                    },
-                ),
-                "grid_tokenizer": (
-                    _grid_choices(),
-                    {
-                        "advanced": True,
-                        "tooltip": "教师 token 网格用的 tokenizer.json；选了才按训练时的 forced 对齐切分，选 none 退回学生自身网格",
-                    },
+                    {"tooltip": "可选文本 LoRA 文件；放在 moss_encoder_loras 目录，默认 none 喵"},
                 ),
             },
         }
@@ -147,15 +185,13 @@ class MossCLIPLoader:
         "projection, so a standard CLIP Text Encode returns 4096-dim conditions."
     )
 
-    def load(self, clip_name, type, adapter, student="none", grid_tokenizer="none", device="default", lora="none"):
+    def load(self, clip_name, type, adapter, device="default", lora="none"):
         """加载 CLIP 并按需包装投影。
 
         Args:
-            clip_name: `models/text_encoders` 下的文件名。
-            type: 固定 `moss_image`。
+            clip_name: `text_encoders` 里的权重文件名，或本地模型目录绝对路径喵。
+            type: 固定 `moss_image`；选目录时忽略喵。
             adapter: 适配器文件名，或 `none`喵。
-            student: 本地 HF 模型目录，或 `none`；非 `none` 时走通用装载喵。
-            grid_tokenizer: 教师网格 tokenizer.json，或 `none`喵。
             device: `default` 或 `cpu`。
             lora: 可选文本 LoRA 文件名，或 `none`喵。
 
@@ -165,11 +201,11 @@ class MossCLIPLoader:
         Raises:
             ValueError: 适配器或模型目录找不到、通用路径缺适配器喵。
         """
-        student_dir = (student or NONE).strip()
-        if student_dir.lower() != NONE:
-            return (self._load_generic(student_dir, adapter, device, grid_tokenizer),)
+        target = str(clip_name or "").strip()
+        if target and os.path.isdir(target):
+            return (self._load_generic(target, adapter, device),)
 
-        clip = comfy_nodes.CLIPLoader().load_clip(clip_name, type, device)[0]
+        clip = comfy_nodes.CLIPLoader().load_clip(target, type, device)[0]
         adapter_name = adapter.strip()
         lora_name = lora.strip()
         adapter_path = None
@@ -194,20 +230,19 @@ class MossCLIPLoader:
             return (clip,)
         return (_ProjectedClip(clip, adapter_path, lora_path),)
 
-    def _load_generic(self, student_dir, adapter, device, grid_tokenizer="none"):
+    def _load_generic(self, student_dir, adapter, device):
         """用通用 transformers 路径装载任意 HF 文本主干喵。
 
         Args:
             student_dir: 本地模型目录绝对路径。
             adapter: 适配器文件名或路径；通用路径必须给适配器喵。
             device: `default` 或 `cpu`喵。
-            grid_tokenizer: 教师网格 `tokenizer.json` 路径，或 `none`喵。
 
         Returns:
             `GenericProjectedClip`，可直接当 ComfyUI 的 CLIP 用喵。
 
         Raises:
-            ValueError: 目录不存在、适配器为 none 或找不到喵。
+            ValueError: 目录不存在、适配器为 none 或找不到、教师词表缺失喵。
         """
         if not os.path.isdir(student_dir):
             raise ValueError(f"找不到模型目录：{student_dir}")
@@ -219,10 +254,9 @@ class MossCLIPLoader:
         )
         if not os.path.isfile(adapter_path):
             raise ValueError(f"找不到适配器：{adapter_name}")
-        grid_name = (grid_tokenizer or NONE).strip()
-        grid_path = None if grid_name.lower() == NONE else grid_name
-        if grid_path is not None and not os.path.isfile(grid_path):
-            raise ValueError(f"找不到网格 tokenizer：{grid_path}")
+        grid_path = _teacher_grid_tokenizer()
+        if grid_path is None:
+            raise ValueError("找不到教师词表 tokenizer.json，无法按训练网格切分喵")
         target = "cpu" if str(device).lower() == "cpu" else None
         key = (
             os.path.abspath(student_dir),
