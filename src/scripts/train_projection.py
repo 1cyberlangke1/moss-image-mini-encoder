@@ -32,7 +32,6 @@ from moss_small_encoder.tokenizer import MOSS_TEMPLATE
 from moss_small_encoder.train.alignment import (
     partition_prompt_indices,
     plan_prompt_batches,
-    weighted_blocks,
 )
 from moss_small_encoder.train.cross_alignment import (
     align_hidden_sequence,
@@ -303,32 +302,33 @@ def _iter_bounded_batches(
             stack.append((low, middle))
 
 
-def balance_by_tokens(
-    prompt_indices: Sequence[int],
+def balance_batches(
+    batches: Sequence[Sequence[int]],
     lengths: Sequence[int],
     world_size: int,
-) -> list[list[int]]:
-    """按累计 token 量把一回合的 prompt 分给各 rank喵。
+) -> list[list[Sequence[int]]]:
+    """按批内 token 总量把一回合的批分给各 rank喵。
 
     输入:
-        prompt_indices: 本回合要处理的 prompt 下标，保持原顺序。
+        batches: 本回合的批列表，每个批是若干 prompt 下标。
         lengths: 每个 prompt 的 token 数，按 prompt 下标索引。
         world_size: rank 数，必须为正。
     输出:
-        长度等于 `world_size` 的列表，第 r 项是 rank r 分到的 prompt 下标喵。
+        长度等于 `world_size` 的列表，第 r 项是 rank r 分到的批喵。
     预期:
-        贪心分配：每个 prompt 交给当前累计 token 最少的 rank。语料按长度降序，
-        连续切分会让 rank0 全是长句、rank1 全是短句，rank1 在 `all_gather` 上
-        等满 1800 秒就超时；交替分配让两 rank 负载接近相等喵。
+        贪心分配：每个批交给当前累计 token 最少的 rank。语料按长度降序，
+        按批数均分会让长句批全落一个 rank，那个 rank 干得久，另一个在
+        `all_gather` 上等满 1800 秒就超时；按 token 均衡后两边耗时接近喵。
     """
     if world_size <= 0:
         raise ValueError("world_size 必须为正喵")
-    buckets: list[list[int]] = [[] for _ in range(world_size)]
+    buckets: list[list[Sequence[int]]] = [[] for _ in range(world_size)]
     loads = [0] * world_size
-    for index in prompt_indices:
+    for batch in batches:
+        cost = sum(int(lengths[index]) for index in batch)
         target = min(range(world_size), key=lambda rank: loads[rank])
-        buckets[target].append(index)
-        loads[target] += int(lengths[index])
+        buckets[target].append(batch)
+        loads[target] += cost
     return buckets
 
 
@@ -1207,8 +1207,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         attention_heads_count = attention_heads(student) if student is not None else 32
-        # numpy 数组取元素会得到 0-d 数组，先转成 Python 列表再参与分配喵
-        length_lookup = [int(value) for value in np.asarray(lengths).reshape(-1)]
+        # 数组取元素可能得到 0-d 对象，先展平再逐个转 int；不依赖 numpy 导入喵
+        flat_lengths = (
+            lengths.reshape(-1) if hasattr(lengths, "reshape") else lengths
+        )
+        length_lookup = [int(value) for value in flat_lengths]
 
         def _report_split(size: int, width: int, elements: int) -> None:
             """打印拆批证据：真实宽度、元素数、预算喵。"""
@@ -1233,8 +1236,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             chunk = global_batches[
                 round_index * round_size : (round_index + 1) * round_size
             ]
-            block_start, block_stop = weighted_blocks(weights, len(chunk))[rank]
-            mine = chunk[block_start:block_stop]
+            # 按批内 token 总量分配，避免长句批全压一个 rank 导致 all_gather 超时喵
+            mine = balance_batches(chunk, length_lookup, world_size)[rank]
             round_tokens = 0
             round_started = time.perf_counter()
             if mine:
