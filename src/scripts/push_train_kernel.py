@@ -296,6 +296,7 @@ def main() -> int:
     if ENTRY == "pipeline":
         import train_pipeline
 
+        student = _resolve_student(PROJECTION_ARGS["student"])
         projection_spec = dict(PROJECTION_ARGS)
         projection_spec["student"] = student
         lora_spec = dict(PIPELINE_ARGS)

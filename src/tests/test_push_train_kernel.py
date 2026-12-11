@@ -398,3 +398,27 @@ def test_runner_without_runtime_dataset_keeps_pip_path():
     )
     assert "RUNTIME_DATASET = ''" in runner
     assert '"pip", "install"' in runner
+
+
+def test_runner_pipeline_resolves_student_before_use():
+    """pipeline 分支必须先解析学生路径，否则会 UnboundLocalError 喵。"""
+    runner = render_runner(
+        student="/kaggle/input/models/alice/qwen3-5-0-8b/transformers/default/1",
+        output="/kaggle/working/projection.safetensors",
+        ridge_lambda=10000.0,
+        max_batch_tokens=32768,
+        max_batch_prompts=128,
+        checkpoint_every=100,
+        limit_prompts=None,
+        runtime_packages=["transformers==5.21.0"],
+        entry="pipeline",
+        pipeline_args={
+            "moss_model": "/kaggle/working/moss",
+            "output_dir": "/tmp/lora",
+            "state_dir": "/tmp/state",
+        },
+    )
+    resolve = 'student = _resolve_student(PROJECTION_ARGS["student"])'
+    assert resolve in runner
+    assert runner.index(resolve) < runner.index('projection_spec["student"] = student')
+    compile(runner, "kaggle_train.py", "exec")
