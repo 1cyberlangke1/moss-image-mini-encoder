@@ -21,10 +21,14 @@ Comfy-Org 发布的 MOSS-Image 文本编码器用私有布局 `asym_w4a8_int8`�
 from __future__ import annotations
 
 import json
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
 import torch
 import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    # 只在注解里引用；comfy_kitchen 是懒加载依赖，bf16 推理不该被它挡住喵
+    from comfy_kitchen.tensor import QuantizedTensor
 
 # 由 comfy_quant blob 里的 format 字段标识。
 QUANT_FORMAT = "asym_w4a8_int8"
