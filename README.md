@@ -152,6 +152,7 @@ MossCLIPLoader(clip_name, type="moss_image", adapter)
 - [ComfyUI-H3-Text-Encoders](https://github.com/alisson-anjos/ComfyUI-H3-Text-Encoders) — 文本编码器 LoRA 与功能 loss 的训练方法参考
 - Qwen3.5 — 基础语言模型：[0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) / [2B](https://huggingface.co/Qwen/Qwen3.5-2B) / [4B](https://huggingface.co/Qwen/Qwen3.5-4B) / [9B](https://huggingface.co/Qwen/Qwen3.5-9B)
 - [Gemma 3 270M](https://huggingface.co/google/gemma-3-270m) — LoRA 与投影联合训练档的基座模型
+- [LFM2-350M](https://huggingface.co/LiquidAI/LFM2-350M) — LoRA 与投影联合训练档的基座模型
 
 ---
 
@@ -159,4 +160,5 @@ MossCLIPLoader(clip_name, type="moss_image", adapter)
 
 本项目代码与适配器权重遵循 [Apache License 2.0](LICENSE) 许可协议。
 `gemma3-270m/merged` 下的合并模型继承基座模型许可，即 [Gemma Terms of Use](https://ai.google.dev/gemma/terms)。
+`lfm2-350m/merged` 下的合并模型继承基座模型许可，即 [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM2-350M/blob/main/LICENSE)。
 第三方组件声明请参阅 [NOTICE](NOTICE)。
