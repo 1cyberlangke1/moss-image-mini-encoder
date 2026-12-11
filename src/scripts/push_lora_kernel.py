@@ -54,6 +54,8 @@ RUNTIME_PACKAGES = json.loads({runtime_packages!r})
 TRAIN_ARGS = json.loads({train_args!r})
 SWEEP = json.loads({sweep!r})
 CPU_WORLD_SIZE = {cpu_world_size!r}
+RUNTIME_DATASET = {runtime_dataset!r}
+READY_ENV_KEY = "MOSS_RUNTIME_READY"
 PROJECTION = {projection!r}
 D_IN = {d_in!r}
 D_OUT = {d_out!r}
@@ -144,15 +146,13 @@ def _write_synthetic_adapter(path: Path) -> None:
     print(f"[lora] 合成投影 {{path}} {{path.stat().st_size}} 字节喵", flush=True)
 
 
-def main() -> int:
-    """装依赖、clone、覆盖源码、跑断点单测、跑小样喵。"""
-    _print_env()
-    _run([sys.executable, "-m", "pip", "install", "-q", *RUNTIME_PACKAGES])
-    # Kaggle 镜像自带 torchao 0.10，peft 检测到低于 0.16 会直接抛错；卸掉即走未安装分支喵
-    subprocess.run(
-        [sys.executable, "-m", "pip", "uninstall", "-y", "-q", "torchao"],
-        check=False,
-    )
+def _prepare_repo() -> None:
+    """clone 公开仓库并把当前工作区源码覆盖上去喵。
+
+    输入: 无（仓库地址与覆盖表来自常量）。
+    输出: 无。
+    预期: 仓库已存在时只覆盖文件，不重复 clone喵。
+    """
     if not (REPO_DIR / "src" / "scripts" / "train_lora.py").is_file():
         _run(["git", "clone", "--depth", "1", "--branch", "dev", REPO_URL, str(REPO_DIR)])
     for relative, content in SOURCE_OVERLAY.items():
@@ -160,12 +160,48 @@ def main() -> int:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
     print(f"[lora] overlay={{len(SOURCE_OVERLAY)}} 个文件喵", flush=True)
-    _run(
-        [sys.executable, "-m", "pytest", "-q", "-o", "pythonpath=src",
-         "src/tests/test_train_lora_resume.py",
-         "src/tests/test_lora_tap_grad.py"],
-        cwd=REPO_DIR,
-    )
+
+
+def _bootstrap_runtime() -> int:
+    """挂环境数据集时，用解包后的 site-packages 重跑本脚本喵。
+
+    输入: 无（RUNTIME_DATASET 常量与 READY 标记）。
+    输出: 子进程退出码。
+    预期: 父进程解包并重启，子进程看到 READY 标记后直接继续，
+          这样 torch / peft / causal_conv1d 全部来自 runtime喵。
+    """
+    sys.path.insert(0, str(REPO_DIR / "src"))
+    from moss_small_encoder.train.runtime_bundle import prepare_runtime
+
+    runtime, environment = prepare_runtime(destination="/kaggle/tmp/moss-runtime")
+    print("[runtime] site-packages", runtime, flush=True)
+    environment[READY_ENV_KEY] = "1"
+    return subprocess.run(
+        [sys.executable, str(Path(__file__).resolve())], env=environment
+    ).returncode
+
+
+def main() -> int:
+    """装依赖、clone、覆盖源码、跑断点单测、跑小样喵。"""
+    if RUNTIME_DATASET and os.environ.get(READY_ENV_KEY) != "1":
+        _prepare_repo()
+        return _bootstrap_runtime()
+    _print_env()
+    if os.environ.get(READY_ENV_KEY) != "1":
+        _run([sys.executable, "-m", "pip", "install", "-q", *RUNTIME_PACKAGES])
+        # Kaggle 镜像自带 torchao 0.10，peft 检测到低于 0.16 会直接抛错；卸掉即走未安装分支喵
+        subprocess.run(
+            [sys.executable, "-m", "pip", "uninstall", "-y", "-q", "torchao"],
+            check=False,
+        )
+    _prepare_repo()
+    if os.environ.get(READY_ENV_KEY) != "1":
+        _run(
+            [sys.executable, "-m", "pytest", "-q", "-o", "pythonpath=src",
+             "src/tests/test_train_lora_resume.py",
+             "src/tests/test_lora_tap_grad.py"],
+            cwd=REPO_DIR,
+        )
 
     if PROJECTION:
         adapter = Path(PROJECTION)
@@ -302,6 +338,27 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
     parser.add_argument("--cpu-world-size", type=int, default=1, help="CPU 用 torchrun 起几个进程喵")
+    parser.add_argument(
+        "--state-dataset",
+        default="",
+        help="跨会话断点的 Kaggle Dataset（owner/slug）；给了就能换会话续训喵",
+    )
+    parser.add_argument(
+        "--state-upload-every",
+        type=int,
+        default=2,
+        help="每几次 checkpoint 上传一次断点喵",
+    )
+    parser.add_argument(
+        "--runtime-dataset",
+        default="",
+        help="环境数据集（owner/slug），只含 runtime.bin；给了就用它里面的依赖训喵",
+    )
+    parser.add_argument(
+        "--extra-packages",
+        default="",
+        help="额外的 pip 包，逗号分隔；例如 flash-linear-attention==0.6.1喵",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if args.d_in <= 0 or args.d_out <= 0:
@@ -331,6 +388,15 @@ def _train_args(args: argparse.Namespace) -> list[str]:
     if args.max_steps > 0:
         argv.extend(["--max-steps", str(args.max_steps)])
     argv.extend(["--rank", str(args.rank), "--alpha", str(args.alpha)])
+    if args.state_dataset:
+        argv.extend(
+            [
+                "--state-dataset",
+                args.state_dataset,
+                "--state-upload-every",
+                str(args.state_upload_every),
+            ]
+        )
     if args.cpu_smoke:
         argv.append("--allow-cpu-smoke")
     return argv
@@ -394,10 +460,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
     account = _current_account()
     overlay = _overlay(ROOT)
+    packages = list(RUNTIME_PACKAGES)
+    packages.extend(
+        item.strip()
+        for item in str(args.extra_packages or "").split(",")
+        if item.strip()
+    )
+    if args.state_dataset and not any(
+        package.split("==")[0] == "kagglehub" for package in packages
+    ):
+        # 跨会话续训要读写断点数据集，缺 kagglehub 会直接失败喵
+        packages.append("kagglehub")
     runner = RUNNER_TEMPLATE.format(
         repo_url=PUBLIC_REPO,
         source_overlay=overlay,
-        runtime_packages=json.dumps(list(RUNTIME_PACKAGES)),
+        runtime_packages=json.dumps(packages),
         train_args=json.dumps(_train_args(args), ensure_ascii=False),
         sweep=json.dumps(_sweep_plan(args), ensure_ascii=False),
         d_in=args.d_in,
@@ -405,7 +482,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         taps=args.taps,
         projection=args.projection,
         cpu_world_size=args.cpu_world_size,
+        runtime_dataset=args.runtime_dataset,
     )
+    sources = [
+        f"{account}/{slug}" for slug in (CORPUS_SLUG, *TEACHER_PARTS, DONE_SLUG)
+    ]
+    if args.runtime_dataset:
+        sources.append(args.runtime_dataset)
     metadata = {
         "id": f"{account}/{args.kernel_slug}",
         "title": args.kernel_slug.replace("-", " "),
@@ -415,9 +498,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "is_private": True,
         "enable_gpu": bool(args.gpu),
         "enable_internet": True,
-        "dataset_sources": [
-            f"{account}/{slug}" for slug in (CORPUS_SLUG, *TEACHER_PARTS, DONE_SLUG)
-        ],
+        "dataset_sources": sources,
         "model_sources": list(args.model_source),
         "competition_sources": [],
         "kernel_sources": [],

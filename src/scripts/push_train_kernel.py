@@ -38,19 +38,38 @@ PUBLIC_REPO = "https://github.com/1cyberlangke1/moss-image-mini-encoder.git"
 
 # Kernel 会 clone 公开仓库，但本地工作区可能领先远端；把这些文件随 Kernel 内嵌，
 # clone 后覆盖，保证 Kaggle 跑的就是当前实现，不依赖 GitHub 推送喵。
-OVERLAY_FILES = (
-    "src/moss_small_encoder/__init__.py",
-    "src/moss_small_encoder/tokenizer.py",
-    "src/moss_small_encoder/train/__init__.py",
-    "src/moss_small_encoder/train/alignment.py",
-    "src/moss_small_encoder/train/cross_alignment.py",
-    "src/moss_small_encoder/train/ridge.py",
-    "src/moss_small_encoder/train/projection.py",
-    "src/moss_small_encoder/train/sharded.py",
-    "src/moss_small_encoder/train/export.py",
-    "src/moss_small_encoder/train/taps.py",
+PACKAGE_ROOT = "src/moss_small_encoder"
+# 脚本层单独列出；包内所有 .py 由 _overlay_paths 自动收集，避免手写清单漏模块喵
+SCRIPT_FILES = (
     "src/scripts/train_projection.py",
+    "src/scripts/train_lora.py",
+    "src/scripts/train_pipeline.py",
+    "src/scripts/tpu_selfcheck.py",
+    "src/scripts/fetch_moss_text_embedder.py",
 )
+
+
+def _overlay_paths(root: Path) -> list[str]:
+    """列出要内嵌进 Kernel 的源码路径喵。
+
+    输入:
+        root: 仓库根目录。
+    输出:
+        相对路径列表（统一 `/` 分隔）：`src/moss_small_encoder` 下全部 `.py`
+        加上 `SCRIPT_FILES`。
+    预期:
+        包内新增模块自动被覆盖，不再依赖手写白名单；缺文件由
+        `collect_source_overlay` 显式报错喵。
+    """
+    package = Path(root) / PACKAGE_ROOT
+    paths = [
+        str(path.relative_to(root)).replace("\\", "/")
+        for path in sorted(package.rglob("*.py"))
+    ]
+    return paths + list(SCRIPT_FILES)
+
+
+OVERLAY_FILES = _overlay_paths(ROOT)
 
 # 自包含运行脚本：Kernel 只上传一个代码文件，所以依赖在启动时安装、
 # 仓库在启动时 clone，绝不把本机路径或账号写进脚本喵。
@@ -68,14 +87,22 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO_URL = {repo_url!r}
 REPO_DIR = Path("/kaggle/working/moss-image-mini-encoder")
 PROJECTION_ARGS = json.loads({projection_args!r})
+PROJECTION_SWEEP = json.loads({projection_sweep!r})
+PIPELINE_ARGS = json.loads({pipeline_args!r})
 SOURCE_OVERLAY = {source_overlay!r}
 RUNTIME_PACKAGES = json.loads({runtime_packages!r})
 CPU_WORLD_SIZE = {cpu_world_size!r}
+ENTRY = {entry!r}
+SWEEP_LIMIT = {sweep_limit!r}
+SWEEP_LIMIT_FROM = {sweep_limit_from!r}
+RUNTIME_DATASET = {runtime_dataset!r}
+READY_ENV_KEY = "MOSS_RUNTIME_READY"
 
 
 def _run(command: list[str]) -> None:
@@ -156,32 +183,143 @@ def _resolve_student(source: str) -> str:
     )
 
 
-def main() -> int:
-    """安装依赖、clone 仓库并调用闭式投影拟合喵。"""
-    _print_env()
-    if CPU_WORLD_SIZE > 1:
-        os.environ.setdefault("PROJECTION_NPROC", str(CPU_WORLD_SIZE))
-    _run([sys.executable, "-m", "pip", "install", "-q", *RUNTIME_PACKAGES])
+def _projection_sweep() -> int:
+    """逐档扫描投影批预算并打印每档真实吞吐喵。
+
+    输入:
+        模块常量 PROJECTION_SWEEP，每项含 batch_tokens / max_prompts / max_padded。
+    输出:
+        进程退出码；train_projection 的原始日志逐档透传到标准输出。
+    预期:
+        只改批预算、其余参数一致，便于横向比较；每档产物写独立临时文件喵。
+    """
+    import train_projection
+
+    base = [
+        "--input-root", "/kaggle/input",
+        "--student", PROJECTION_ARGS["student"],
+        "--dtype", PROJECTION_ARGS["dtype"],
+        "--device", str(PROJECTION_ARGS.get("device") or "auto"),
+        "--ridge-lambda", str(PROJECTION_ARGS["ridge_lambda"]),
+        "--checkpoint-every", "0",
+        "--round-batches", str(PROJECTION_ARGS.get("round_batches", 400)),
+        "--limit-prompts", str(SWEEP_LIMIT),
+        "--limit-from", SWEEP_LIMIT_FROM,
+    ]
+    for index, config in enumerate(PROJECTION_SWEEP, start=1):
+        print(
+            "[sweep] BEGIN", index, "/", len(PROJECTION_SWEEP),
+            json.dumps(config, ensure_ascii=False), "喵", flush=True,
+        )
+        started = time.perf_counter()
+        code = train_projection.main(
+            base
+            + [
+                "--output", "/kaggle/working/sweep/proj_" + str(index) + ".safetensors",
+                "--max-batch-tokens", str(config["batch_tokens"]),
+                "--max-batch-prompts", str(config["max_prompts"]),
+                "--max-padded-tokens", str(config["max_padded"]),
+            ]
+        )
+        print(
+            "[sweep] END", index, "code=", code,
+            "wall=", round(time.perf_counter() - started, 1), "s喵", flush=True,
+        )
+    return 0
+
+
+def _prepare_repo() -> None:
+    """clone 公开仓库并把当前工作区源码覆盖上去喵。
+
+    输入: 无（仓库地址与覆盖表来自常量）。
+    输出: 无。
+    预期: 仓库已存在时只覆盖文件，不重复 clone；覆盖后打印文件数喵。
+    """
     if not (REPO_DIR / "src" / "scripts" / "train_projection.py").is_file():
         _run(
             [
-                "git",
-                "clone",
-                "--depth",
-                "1",
-                "--branch",
-                "dev",
-                REPO_URL,
-                str(REPO_DIR),
+                "git", "clone", "--depth", "1", "--branch", "dev",
+                REPO_URL, str(REPO_DIR),
             ]
         )
     for relative, content in SOURCE_OVERLAY.items():
         target = REPO_DIR / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-    print(f"[train] overlay={{len(SOURCE_OVERLAY)}} files喵", flush=True)
+    print("[train] overlay", len(SOURCE_OVERLAY), "files喵", flush=True)
+
+
+def _bootstrap_runtime() -> int | None:
+    """挂环境数据集时，用解包后的 site-packages 重跑本脚本喵。
+
+    输入: 无（RUNTIME_DATASET 常量与 READY 标记）。
+    输出: 子进程退出码；无需重跑时返回 None。
+    预期: 父进程解包并重启，子进程看到 READY 标记后直接继续，
+          这样 torch 第一次导入就发生在 runtime 环境里喵。
+    """
+    if not RUNTIME_DATASET or os.environ.get(READY_ENV_KEY) == "1":
+        return None
+    sys.path.insert(0, str(REPO_DIR / "src"))
+    from moss_small_encoder.train.runtime_bundle import prepare_runtime
+
+    runtime, environment = prepare_runtime(destination="/kaggle/tmp/moss-runtime")
+    print("[runtime] site-packages", runtime, flush=True)
+    environment[READY_ENV_KEY] = "1"
+    return subprocess.run(
+        [sys.executable, str(Path(__file__).resolve())], env=environment
+    ).returncode
+
+
+def main() -> int:
+    """安装依赖、clone 仓库并调用闭式投影拟合喵。"""
+    if RUNTIME_DATASET and os.environ.get(READY_ENV_KEY) != "1":
+        _prepare_repo()
+        code = _bootstrap_runtime()
+        if code is not None:
+            return code
+    _print_env()
+    if CPU_WORLD_SIZE > 1:
+        os.environ.setdefault("PROJECTION_NPROC", str(CPU_WORLD_SIZE))
+    if os.environ.get(READY_ENV_KEY) != "1":
+        _run([sys.executable, "-m", "pip", "install", "-q", *RUNTIME_PACKAGES])
+    _prepare_repo()
     sys.path.insert(0, str(REPO_DIR / "src" / "scripts"))
     sys.path.insert(0, str(REPO_DIR / "src"))
+    if PROJECTION_ARGS.get("device") == "xla":
+        os.environ.setdefault("PJRT_DEVICE", "TPU")
+    if ENTRY == "selfcheck":
+        import tpu_selfcheck
+
+        return tpu_selfcheck.main()
+    if ENTRY == "projection-sweep":
+        return _projection_sweep()
+    if ENTRY == "pipeline":
+        import train_pipeline
+
+        projection_spec = dict(PROJECTION_ARGS)
+        projection_spec["student"] = student
+        lora_spec = dict(PIPELINE_ARGS)
+        lora_spec["student"] = student
+        if lora_spec.pop("fetch_moss", False):
+            # MOSS 文本 embedder 是功能损失的参照，Kernel 里现场取，不随镜像分发喵
+            moss_dir = Path(
+                lora_spec.get("moss_model") or "/kaggle/working/moss_text_embedder"
+            )
+            if not (moss_dir / "transformer" / "model.safetensors").is_file():
+                _run(
+                    [
+                        sys.executable,
+                        str(REPO_DIR / "src" / "scripts" / "fetch_moss_text_embedder.py"),
+                        "--output-dir", str(moss_dir),
+                    ]
+                )
+            lora_spec["moss_model"] = str(moss_dir)
+        return train_pipeline.main(
+            [
+                "--projection-json", json.dumps(projection_spec, ensure_ascii=False),
+                "--lora-json", json.dumps(lora_spec, ensure_ascii=False),
+            ]
+        )
     import torch
     import transformers
 
@@ -216,6 +354,7 @@ def main() -> int:
         "--student", student,
         "--output", PROJECTION_ARGS["output"],
         "--dtype", PROJECTION_ARGS["dtype"],
+        "--device", str(PROJECTION_ARGS.get("device") or "auto"),
         "--ridge-lambda", str(PROJECTION_ARGS["ridge_lambda"]),
         "--max-batch-tokens", str(PROJECTION_ARGS["max_batch_tokens"]),
         "--max-batch-prompts", str(PROJECTION_ARGS["max_batch_prompts"]),
@@ -379,6 +518,8 @@ def build_kernel_metadata(
     enable_gpu: bool = True,
     kernel_slug: str = KERNEL_SLUG,
     code_file: str = "kaggle_train.py",
+    enable_tpu: bool = False,
+    machine_shape: str = "",
 ) -> dict:
     """生成 Kernel 元数据：自动挂载训练来源与学生模型喵。
 
@@ -387,10 +528,12 @@ def build_kernel_metadata(
         sources: 语料与教师分片等 Dataset 引用。
         model_sources: Kaggle Model 引用，按 `owner/model/framework/instance/version`。
         enable_gpu: True 用 T4×2，False 用 CPU 做环境预检。
+        enable_tpu: True 时开 TPU，并关闭 GPU喵。
+        machine_shape: 覆盖机器形状；TPU 用 `Tpu1VmV38`喵。
     输出:
         可直接写盘的字典。
     预期:
-        不包含任何硬编码账号；GPU 关闭时不写 `machine_shape`喵。
+        不包含任何硬编码账号；GPU 与 TPU 都关闭时不写 `machine_shape`喵。
     """
     metadata = {
         "id": f"{account}/{kernel_slug}",
@@ -399,8 +542,8 @@ def build_kernel_metadata(
         "language": "python",
         "kernel_type": "script",
         "is_private": True,
-        "enable_gpu": bool(enable_gpu),
-        "enable_tpu": False,
+        "enable_gpu": bool(enable_gpu) and not enable_tpu,
+        "enable_tpu": bool(enable_tpu),
         "enable_internet": True,
         "docker_image_pinning_type": "latest",
         "dataset_sources": list(sources),
@@ -408,7 +551,9 @@ def build_kernel_metadata(
         "kernel_sources": [],
         "model_sources": list(model_sources),
     }
-    if enable_gpu:
+    if enable_tpu:
+        metadata["machine_shape"] = machine_shape or "Tpu1VmV38"
+    elif enable_gpu:
         metadata["machine_shape"] = "NvidiaTeslaT4"
     return metadata
 
@@ -453,6 +598,13 @@ def render_runner(
     cpu_world_size: int = 0,
     round_batches: int = 400,
     limit_from: str = "head",
+    device: str = "auto",
+    entry: str = "projection",
+    projection_sweep: Sequence[dict] = (),
+    sweep_limit: int = 4000,
+    sweep_limit_from: str = "tail",
+    pipeline_args: dict | None = None,
+    runtime_dataset: str = "",
 ) -> str:
     """生成自包含 Kernel 脚本，账号与挂载清单都不进脚本喵。
 
@@ -468,6 +620,7 @@ def render_runner(
             "student": student,
             "output": output,
             "dtype": dtype,
+            "device": str(device),
             "ridge_lambda": ridge_lambda,
             "max_batch_tokens": max_batch_tokens,
             "max_batch_prompts": max_batch_prompts,
@@ -487,9 +640,15 @@ def render_runner(
     return RUNNER_TEMPLATE.format(
         repo_url=repo_url,
         projection_args=projection_args,
+        projection_sweep=json.dumps(list(projection_sweep), ensure_ascii=False),
+        pipeline_args=json.dumps(dict(pipeline_args or {}), ensure_ascii=False),
         source_overlay=dict(source_overlay or {}),
         runtime_packages=json.dumps(list(runtime_packages), ensure_ascii=False),
         cpu_world_size=int(cpu_world_size),
+        entry=str(entry),
+        sweep_limit=int(sweep_limit),
+        sweep_limit_from=str(sweep_limit_from),
+        runtime_dataset=str(runtime_dataset or ""),
     )
 
 
@@ -511,6 +670,39 @@ def stage_kernel(directory: Path, metadata: dict, runner: str) -> Path:
     return directory
 
 
+def parse_sweep_grid(value: str) -> list[dict]:
+    """把 `batch_tokens:max_prompts:max_padded` 网格解析成配置列表喵。
+
+    输入:
+        value: 逗号分隔的档位，每档三段冒号分隔的正整数。
+    输出:
+        字典列表，键固定为 `batch_tokens` / `max_prompts` / `max_padded`。
+    预期:
+        段数不对、出现非正整数或整串为空时抛 `ValueError`，绝不静默跳档喵。
+    """
+    plan: list[dict] = []
+    for item in str(value or "").split(","):
+        text = item.strip()
+        if not text:
+            continue
+        parts = text.split(":")
+        if len(parts) != 3:
+            raise ValueError(f"扫描档位必须是 batch:prompts:padded，实际 {text!r}喵")
+        numbers = [int(part) for part in parts]
+        if any(number <= 0 for number in numbers):
+            raise ValueError(f"扫描档位必须全为正整数，实际 {text!r}喵")
+        plan.append(
+            {
+                "batch_tokens": numbers[0],
+                "max_prompts": numbers[1],
+                "max_padded": numbers[2],
+            }
+        )
+    if not plan:
+        raise ValueError("扫描网格为空喵")
+    return plan
+
+
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     """构造一键推送参数喵。"""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -521,8 +713,64 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         action="store_true",
         help="关闭 GPU，用 CPU 做环境与模型预检喵",
     )
+    parser.add_argument(
+        "--tpu",
+        action="store_true",
+        help="用 TPU 跑：开 enable_tpu、关 GPU、默认单进程喵",
+    )
+    parser.add_argument(
+        "--world-size",
+        type=int,
+        default=0,
+        help="覆盖进程数（PROJECTION_NPROC）；0 表示按设备自动决定喵",
+    )
+    parser.add_argument(
+        "--machine-shape",
+        default="",
+        help="覆盖 machine_shape，TPU 默认 Tpu1VmV38喵",
+    )
+    parser.add_argument(
+        "--device",
+        choices=("auto", "cuda", "xla", "cpu"),
+        default="",
+        help="覆盖训练设备；默认由 --tpu / --cpu 推断喵",
+    )
+    parser.add_argument(
+        "--entry",
+        choices=("projection", "selfcheck", "projection-sweep", "pipeline"),
+        default="projection",
+        help="Kernel 入口：projection 跑正式拟合，selfcheck 跑一次性综合自检，"
+        "projection-sweep 逐档扫批预算测吞吐，pipeline 先投影再训 LoRA喵",
+    )
+    parser.add_argument(
+        "--pipeline-json",
+        default="",
+        help="pipeline 入口的 LoRA 段 JSON 规格（moss_model/output_dir/state_dir 等）喵",
+    )
+    parser.add_argument(
+        "--sweep-grid",
+        default="16384:64:32768,32768:128:65536,65536:256:131072",
+        help="投影扫描档位 batch_tokens:max_prompts:max_padded，逗号分隔喵",
+    )
+    parser.add_argument(
+        "--sweep-limit",
+        type=int,
+        default=4000,
+        help="每档扫描用多少条 prompt喵",
+    )
+    parser.add_argument(
+        "--sweep-limit-from",
+        choices=("head", "tail"),
+        default="tail",
+        help="扫描取样从语料头部还是尾部取喵",
+    )
     parser.add_argument("--kernel-slug", default=KERNEL_SLUG)
     parser.add_argument("--student", default="Qwen/Qwen3.5-0.8B")
+    parser.add_argument(
+        "--runtime-dataset",
+        default="",
+        help="环境数据集（owner/slug），只含 runtime.bin；给了就用它里面的依赖跑喵",
+    )
     parser.add_argument(
         "--model-source",
         action="append",
@@ -614,17 +862,56 @@ def main(argv: Sequence[str] | None = None) -> int:
         api, account, args.extra_dataset or ()
     )
     sources = list(
-        dict.fromkeys([corpus, *parts, done, *(args.extra_dataset or [])])
+        dict.fromkeys(
+            [
+                corpus,
+                *parts,
+                done,
+                *(args.extra_dataset or []),
+                *([args.runtime_dataset] if args.runtime_dataset else []),
+            ]
+        )
     )
+    if args.runtime_dataset:
+        files = getattr(
+            api.dataset_list_files(args.runtime_dataset), "files", []
+        ) or []
+        names = {str(getattr(item, "name", "")) for item in files}
+        if "runtime.bin" not in names:
+            raise RuntimeError(
+                f"环境数据集 {args.runtime_dataset} 里没有 runtime.bin喵"
+            )
     if args.state_dataset and args.state_dataset not in sources:
         sources.append(args.state_dataset)
+    pipeline_options = json.loads(args.pipeline_json) if args.pipeline_json else {}
+    lora_state = str(pipeline_options.get("state_dataset") or "")
+    if lora_state and lora_state not in sources:
+        sources.append(lora_state)
+    # 批处理会话不能动态挂载数据集；断点数据集必须在启动前就挂上，否则读不到喵
+    for state_ref in filter(None, (args.state_dataset, lora_state)):
+        raw_status = str(api.dataset_status(state_ref)).split(".")[-1].strip().lower()
+        if raw_status != "ready":
+            raise RuntimeError(
+                f"断点数据集 {state_ref} 状态是 {raw_status!r}，不是 ready喵"
+            )
     model_sources = list(args.model_source or [])
+    device = args.device or ("xla" if args.tpu else ("cpu" if args.cpu else "auto"))
+    if args.world_size > 0:
+        world_size = args.world_size
+    elif args.tpu:
+        world_size = 1
+    elif args.cpu:
+        world_size = 2
+    else:
+        world_size = 0
     metadata = build_kernel_metadata(
         account,
         sources=sources,
         model_sources=model_sources,
-        enable_gpu=not args.cpu,
+        enable_gpu=not (args.cpu or args.tpu),
         kernel_slug=args.kernel_slug,
+        enable_tpu=args.tpu,
+        machine_shape=args.machine_shape,
     )
     packages = [item.strip() for item in args.runtime_packages.split(",") if item.strip()]
     if args.state_dataset and not any(
@@ -648,8 +935,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         state_dataset=args.state_dataset,
         state_upload_every=args.state_upload_every,
         source_overlay=collect_source_overlay(ROOT),
-        cpu_world_size=(0 if not args.cpu else 2),
+        cpu_world_size=world_size,
         round_batches=args.round_batches,
+        device=device,
+        entry=args.entry,
+        projection_sweep=(
+            parse_sweep_grid(args.sweep_grid)
+            if args.entry == "projection-sweep"
+            else ()
+        ),
+        sweep_limit=args.sweep_limit,
+        sweep_limit_from=args.sweep_limit_from,
+        pipeline_args=(
+            pipeline_options
+        ),
+        runtime_dataset=args.runtime_dataset,
     )
     stage = stage_kernel(STAGE, metadata, runner)
     print(f"[push] account={account}喵")
@@ -657,6 +957,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"[push] overlay={len(collect_source_overlay(ROOT))} files喵")
     print(f"[push] datasets={len(sources)} -> {json.dumps(sources, ensure_ascii=False)}喵")
     print(f"[push] models={json.dumps(model_sources, ensure_ascii=False)} gpu={not args.cpu}喵")
+    print(f"[push] device={device} tpu={args.tpu} world_size={world_size}喵")
     print(
         f"[push] state={args.state_dataset or 'off'} "
         f"upload_every={args.state_upload_every}喵"

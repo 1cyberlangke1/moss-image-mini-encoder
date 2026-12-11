@@ -25,6 +25,7 @@ from push_train_kernel import (
     collect_training_sources,
     current_username,
     discover_owned,
+    parse_sweep_grid,
     render_runner,
     stage_kernel,
 )
@@ -298,6 +299,21 @@ def test_runner_has_no_account_and_keeps_args():
     assert "train_projection.main" in runner
 
 
+def test_overlay_covers_encoder_and_quant_modules():
+    """覆盖表必须包含 encode/ 整包，否则 kernel 里跑的仍是远端旧版喵。"""
+    names = {item.replace("\\", "/") for item in OVERLAY_FILES}
+    assert "src/moss_small_encoder/encode/quant.py" in names
+    assert "src/moss_small_encoder/encode/encoder.py" in names
+    assert "src/moss_small_encoder/train/runtime_bundle.py" in names
+    assert "src/scripts/train_pipeline.py" in names
+
+
+def test_overlay_files_all_exist():
+    root = Path(__file__).resolve().parents[2]
+    missing = [item for item in OVERLAY_FILES if not (root / item).is_file()]
+    assert missing == []
+
+
 def test_stage_kernel_rebuilds_directory_with_two_files(tmp_path: Path):
     stage = tmp_path / "stage"
     stage.mkdir()
@@ -308,3 +324,77 @@ def test_stage_kernel_rebuilds_directory_with_two_files(tmp_path: Path):
     assert names == ["kaggle_train.py", "kernel-metadata.json"]
     written = json.loads((target / "kernel-metadata.json").read_text(encoding="utf-8"))
     assert written["dataset_sources"] == ["alice/moss-corpus"]
+
+
+def test_parse_sweep_grid_expands_each_level():
+    plan = parse_sweep_grid("16384:64:32768, 32768:128:65536")
+    assert plan == [
+        {"batch_tokens": 16384, "max_prompts": 64, "max_padded": 32768},
+        {"batch_tokens": 32768, "max_prompts": 128, "max_padded": 65536},
+    ]
+
+
+@pytest.mark.parametrize("value", ["16384:64", "0:64:32768", "16384:0:32768", "abc:1:2", ""])
+def test_parse_sweep_grid_rejects_bad_level(value: str):
+    with pytest.raises(ValueError):
+        parse_sweep_grid(value)
+
+
+def test_runner_embeds_projection_sweep_levels():
+    runner = render_runner(
+        student="/kaggle/input/models/alice/qwen3-5-0-8b/transformers/default/1",
+        output="/kaggle/working/sweep/projection.safetensors",
+        ridge_lambda=10000.0,
+        max_batch_tokens=16384,
+        max_batch_prompts=64,
+        checkpoint_every=100,
+        limit_prompts=None,
+        runtime_packages=["transformers==5.21.0"],
+        entry="projection-sweep",
+        projection_sweep=parse_sweep_grid("16384:64:32768,65536:256:131072"),
+        sweep_limit=4000,
+        sweep_limit_from="tail",
+    )
+    assert "ENTRY = 'projection-sweep'" in runner
+    assert '"batch_tokens": 16384' in runner
+    assert '"max_padded": 131072' in runner
+    assert "SWEEP_LIMIT = 4000" in runner
+    assert "SWEEP_LIMIT_FROM = 'tail'" in runner
+    assert "def _projection_sweep()" in runner
+    assert "return _projection_sweep()" in runner
+    compile(runner, "kaggle_train.py", "exec")
+
+
+def test_runner_embeds_runtime_dataset_bootstrap():
+    runner = render_runner(
+        student="/kaggle/input/models/alice/qwen3-5-0-8b/transformers/default/1",
+        output="/kaggle/working/projection.safetensors",
+        ridge_lambda=10000.0,
+        max_batch_tokens=32768,
+        max_batch_prompts=128,
+        checkpoint_every=100,
+        limit_prompts=None,
+        runtime_packages=["transformers==5.21.0"],
+        runtime_dataset="alice/moss-teacher-gpu-runtime-bf16",
+    )
+    assert "RUNTIME_DATASET = 'alice/moss-teacher-gpu-runtime-bf16'" in runner
+    assert 'READY_ENV_KEY = "MOSS_RUNTIME_READY"' in runner
+    assert "def _bootstrap_runtime()" in runner
+    assert "def _prepare_repo()" in runner
+    assert "prepare_runtime(destination=" in runner
+    compile(runner, "kaggle_train.py", "exec")
+
+
+def test_runner_without_runtime_dataset_keeps_pip_path():
+    runner = render_runner(
+        student="Qwen/Qwen3.5-0.8B",
+        output="/kaggle/working/projection.safetensors",
+        ridge_lambda=10000.0,
+        max_batch_tokens=16384,
+        max_batch_prompts=64,
+        checkpoint_every=100,
+        limit_prompts=None,
+        runtime_packages=["transformers==5.21.0"],
+    )
+    assert "RUNTIME_DATASET = ''" in runner
+    assert '"pip", "install"' in runner
