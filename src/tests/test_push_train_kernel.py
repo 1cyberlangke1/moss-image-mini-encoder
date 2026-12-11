@@ -305,7 +305,6 @@ def test_overlay_covers_encoder_and_quant_modules():
     assert "src/moss_small_encoder/encode/quant.py" in names
     assert "src/moss_small_encoder/encode/encoder.py" in names
     assert "src/moss_small_encoder/train/runtime_bundle.py" in names
-    assert "src/scripts/train_pipeline.py" in names
 
 
 def test_overlay_files_all_exist():
@@ -401,7 +400,7 @@ def test_runner_without_runtime_dataset_keeps_pip_path():
 
 
 def test_runner_pipeline_resolves_student_before_use():
-    """pipeline 分支必须先解析学生路径，否则会 UnboundLocalError 喵。"""
+    """pipeline 分支已移除，模板里不应再出现 train_pipeline 喵。"""
     runner = render_runner(
         student="/kaggle/input/models/alice/qwen3-5-0-8b/transformers/default/1",
         output="/kaggle/working/projection.safetensors",
@@ -411,14 +410,7 @@ def test_runner_pipeline_resolves_student_before_use():
         checkpoint_every=100,
         limit_prompts=None,
         runtime_packages=["transformers==5.21.0"],
-        entry="pipeline",
-        pipeline_args={
-            "moss_model": "/kaggle/working/moss",
-            "output_dir": "/tmp/lora",
-            "state_dir": "/tmp/state",
-        },
     )
-    resolve = 'student = _resolve_student(PROJECTION_ARGS["student"])'
-    assert resolve in runner
-    assert runner.index(resolve) < runner.index('projection_spec["student"] = student')
+    assert "train_pipeline" not in runner
+    assert "PIPELINE_ARGS" not in runner
     compile(runner, "kaggle_train.py", "exec")

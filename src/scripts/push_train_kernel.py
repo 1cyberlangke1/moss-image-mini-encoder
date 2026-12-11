@@ -43,7 +43,6 @@ PACKAGE_ROOT = "src/moss_small_encoder"
 SCRIPT_FILES = (
     "src/scripts/train_projection.py",
     "src/scripts/train_lora.py",
-    "src/scripts/train_pipeline.py",
     "src/scripts/tpu_selfcheck.py",
     "src/scripts/fetch_moss_text_embedder.py",
 )
@@ -94,7 +93,6 @@ REPO_URL = {repo_url!r}
 REPO_DIR = Path("/kaggle/working/moss-image-mini-encoder")
 PROJECTION_ARGS = json.loads({projection_args!r})
 PROJECTION_SWEEP = json.loads({projection_sweep!r})
-PIPELINE_ARGS = json.loads({pipeline_args!r})
 SOURCE_OVERLAY = {source_overlay!r}
 RUNTIME_PACKAGES = json.loads({runtime_packages!r})
 CPU_WORLD_SIZE = {cpu_world_size!r}
@@ -293,34 +291,6 @@ def main() -> int:
         return tpu_selfcheck.main()
     if ENTRY == "projection-sweep":
         return _projection_sweep()
-    if ENTRY == "pipeline":
-        import train_pipeline
-
-        student = _resolve_student(PROJECTION_ARGS["student"])
-        projection_spec = dict(PROJECTION_ARGS)
-        projection_spec["student"] = student
-        lora_spec = dict(PIPELINE_ARGS)
-        lora_spec["student"] = student
-        if lora_spec.pop("fetch_moss", False):
-            # MOSS 文本 embedder 是功能损失的参照，Kernel 里现场取，不随镜像分发喵
-            moss_dir = Path(
-                lora_spec.get("moss_model") or "/kaggle/working/moss_text_embedder"
-            )
-            if not (moss_dir / "transformer" / "model.safetensors").is_file():
-                _run(
-                    [
-                        sys.executable,
-                        str(REPO_DIR / "src" / "scripts" / "fetch_moss_text_embedder.py"),
-                        "--output-dir", str(moss_dir),
-                    ]
-                )
-            lora_spec["moss_model"] = str(moss_dir)
-        return train_pipeline.main(
-            [
-                "--projection-json", json.dumps(projection_spec, ensure_ascii=False),
-                "--lora-json", json.dumps(lora_spec, ensure_ascii=False),
-            ]
-        )
     import torch
     import transformers
 
@@ -604,7 +574,6 @@ def render_runner(
     projection_sweep: Sequence[dict] = (),
     sweep_limit: int = 4000,
     sweep_limit_from: str = "tail",
-    pipeline_args: dict | None = None,
     runtime_dataset: str = "",
 ) -> str:
     """生成自包含 Kernel 脚本，账号与挂载清单都不进脚本喵。
@@ -642,7 +611,6 @@ def render_runner(
         repo_url=repo_url,
         projection_args=projection_args,
         projection_sweep=json.dumps(list(projection_sweep), ensure_ascii=False),
-        pipeline_args=json.dumps(dict(pipeline_args or {}), ensure_ascii=False),
         source_overlay=dict(source_overlay or {}),
         runtime_packages=json.dumps(list(runtime_packages), ensure_ascii=False),
         cpu_world_size=int(cpu_world_size),
@@ -738,15 +706,10 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--entry",
-        choices=("projection", "selfcheck", "projection-sweep", "pipeline"),
+        choices=("projection", "selfcheck", "projection-sweep"),
         default="projection",
         help="Kernel 入口：projection 跑正式拟合，selfcheck 跑一次性综合自检，"
-        "projection-sweep 逐档扫批预算测吞吐，pipeline 先投影再训 LoRA喵",
-    )
-    parser.add_argument(
-        "--pipeline-json",
-        default="",
-        help="pipeline 入口的 LoRA 段 JSON 规格（moss_model/output_dir/state_dir 等）喵",
+        "projection-sweep 逐档扫批预算测吞吐喵",
     )
     parser.add_argument(
         "--sweep-grid",
@@ -884,12 +847,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
     if args.state_dataset and args.state_dataset not in sources:
         sources.append(args.state_dataset)
-    pipeline_options = json.loads(args.pipeline_json) if args.pipeline_json else {}
-    lora_state = str(pipeline_options.get("state_dataset") or "")
-    if lora_state and lora_state not in sources:
-        sources.append(lora_state)
     # 批处理会话不能动态挂载数据集；断点数据集必须在启动前就挂上，否则读不到喵
-    for state_ref in filter(None, (args.state_dataset, lora_state)):
+    for state_ref in filter(None, (args.state_dataset,)):
         raw_status = str(api.dataset_status(state_ref)).split(".")[-1].strip().lower()
         if raw_status != "ready":
             raise RuntimeError(
@@ -947,9 +906,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         sweep_limit=args.sweep_limit,
         sweep_limit_from=args.sweep_limit_from,
-        pipeline_args=(
-            pipeline_options
-        ),
         runtime_dataset=args.runtime_dataset,
     )
     stage = stage_kernel(STAGE, metadata, runner)

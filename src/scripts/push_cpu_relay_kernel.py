@@ -27,7 +27,6 @@ SLUG = "moss-cpu-relay-check"
 STATE_HANDLE = "cyberlangke/moss-cpu-relay-state"
 TEST_FILES = (
     "src/tests/test_train_lora_resume.py",
-    "src/tests/test_train_pipeline.py",
     "src/tests/test_runtime_bundle.py",
 )
 
