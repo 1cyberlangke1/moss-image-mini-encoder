@@ -39,3 +39,10 @@ exclude = ["comfyui_node*", "tests*", "scripts*", "tools*"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["src/tests"]
+filterwarnings = [
+    # 只压三方库的已知告警，本仓库自己的告警照常显示喵
+    "ignore:.*pynvml.*:FutureWarning",
+    "ignore:.*Triton is not supported.*:UserWarning",
+    "ignore:.*script_method.*:DeprecationWarning",
+    "ignore:.*expandable_segments not supported.*:UserWarning",
+]

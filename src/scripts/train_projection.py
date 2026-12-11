@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+if os.name != "nt":
+    # expandable_segments 只有 Linux 的 CUDA 分配器实现；Windows 上设了只会刷警告喵
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import argparse
 import json
@@ -52,15 +54,25 @@ from moss_small_encoder.train.ridge import (
     save_accumulator,
 )
 from moss_small_encoder.train.sharded import TeacherShardCache
+from moss_small_encoder.train import accelerator
 from moss_small_encoder.train.taps import config_layer_count, resolve_taps
 
 
-def _distributed_context() -> tuple[int, int, int, torch.device]:
-    """初始化 Gloo，并返回 rank、world、local_rank 与设备喵。"""
+def _distributed_context(prefer: str = "auto") -> tuple[int, int, int, torch.device]:
+    """初始化进程组，返回 rank、world、local_rank 与设备喵。
+
+    输入:
+        prefer: `auto` / `cuda` / `xla` / `cpu`。
+    输出:
+        `(rank, world_size, local_rank, device)`。
+    预期:
+        集合通信仍用 gloo（只在收尾传 CPU 统计量，TCP 就够）；
+        设备按 prefer 解析，TPU 时返回 `xla`，CUDA 时设置当前卡喵。
+    """
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    has_cuda = torch.cuda.device_count() > 0
+    device = accelerator.resolve_device(prefer)
     if world_size > 1:
         # 唯一一次集合通信是收尾时的 CPU 统计量求和，用 gloo 就够；
         # 这样缩尾阶段不初始化 NCCL，也不让 GPU 驱动参与通信喵。
@@ -72,11 +84,17 @@ def _distributed_context() -> tuple[int, int, int, torch.device]:
             f"[projection] 进程组 gloo 超时={int(timeout.total_seconds())}s喵",
             flush=True,
         )
-    if has_cuda:
-        torch.cuda.set_device(local_rank)
-        device = torch.device("cuda", local_rank)
-    else:
-        device = torch.device("cpu")
+    if accelerator.is_xla(device):
+        # 多进程时按 local_rank 绑到各自的 TPU 核心；单进程就用默认设备喵
+        if world_size > 1:
+            device = torch.device("xla", local_rank)
+    elif device.type == "cuda":
+        # WORLD_SIZE 大于可见卡数时不要抛 invalid device ordinal，直接退回 CPU 喵
+        if local_rank >= torch.cuda.device_count():
+            device = torch.device("cpu")
+        else:
+            torch.cuda.set_device(local_rank)
+            device = torch.device("cuda", local_rank)
     return rank, world_size, local_rank, device
 
 
@@ -377,6 +395,15 @@ def _probe_batch_budget(
         只做前向与一次假 Ridge 累加，不写任何断点；
         结束后释放探针张量并清空显存缓存喵。
     """
+    if device.type != "cuda":
+        # TPU 上没有 CUDA 的显存读数接口，auto-batch 探针只服务 CUDA；
+        # 非 CUDA 设备直接沿用调用方指定的预算，避免启动即抛喵
+        print(
+            f"[projection] 非 CUDA 设备({device})跳过 auto-batch 探针，"
+            f"沿用预算 {args.max_batch_tokens}喵",
+            flush=True,
+        )
+        return int(args.max_batch_tokens), {}
     total_bytes = int(torch.cuda.get_device_properties(device).total_memory)
     peaks: dict[int, int | None] = {}
     cache: dict[int, list[int]] = {}
@@ -867,6 +894,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         default="bfloat16",
         help="学生前向精度，默认 bfloat16；float16 只在显式指定时启用喵",
     )
+    parser.add_argument(
+        "--device",
+        choices=("auto", "cuda", "xla", "cpu"),
+        default="auto",
+        help="训练设备；xla 表示 TPU，auto 先探 XLA 再探 CUDA喵",
+    )
     parser.add_argument("--max-batch-tokens", type=int, default=16384)
     parser.add_argument("--max-batch-prompts", type=int, default=64)
     parser.add_argument(
@@ -951,12 +984,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     forced_nproc = int(os.environ.get("PROJECTION_NPROC", "0") or 0)
     nproc = 0
     if not args.worker and "RANK" not in os.environ:
-        if torch.cuda.is_available() and torch.cuda.device_count() > 1:
-            nproc = torch.cuda.device_count()
-        elif forced_nproc > 1:
-            # CPU 校验用：没有多卡时也起多个进程，
-            # 让分活、回传与回合断点这些分支真的被执行喵。
+        # 显式指定优先（TPU 冒烟常用单进程），否则按可见加速器自动决定喵
+        if forced_nproc > 0:
             nproc = forced_nproc
+        else:
+            xla_count = accelerator.device_count(args.device)
+            if xla_count > 1:
+                nproc = xla_count
+            elif torch.cuda.is_available() and torch.cuda.device_count() > 1:
+                nproc = torch.cuda.device_count()
     if nproc > 1:
         command = [
             sys.executable,
@@ -971,7 +1007,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ]
         return subprocess.run(command).returncode
 
-    rank, world_size, _, device = _distributed_context()
+    rank, world_size, _, device = _distributed_context(args.device)
+    # TPU 没有 fp64：累加降为 fp32，求解前再整体升到主机 fp64喵
+    accum_dtype = torch.float32 if accelerator.is_xla(device) else torch.float64
     print(
         f"[projection] rank{rank}/{world_size} 启动："
         f"device={device} pid={os.getpid()}喵",
@@ -1222,6 +1260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 int(teacher.shape[1]),
                                 drop_first=1,
                                 device=device,
+                                accum_dtype=accum_dtype,
                             )
                         before = accumulator.n
                         accumulator.add_tensor(aligned, teacher, lengths=expected)

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import gc
 import json
 import os
 import socket
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
@@ -701,7 +704,9 @@ def _run_cpu_training_process(
 ) -> subprocess.CompletedProcess[str]:
     """运行独立训练脚本，可用静态 rendezvous 启动多个 CPU rank喵。"""
     environment = os.environ.copy()
-    environment["CUDA_VISIBLE_DEVICES"] = ""
+    # Windows 上空字符串不会屏蔽显卡（实测 rank1 仍能看到 RTX 4060），
+    # 必须用 -1 才是「没有可见 GPU」，否则 local_rank=1 会抛 invalid device ordinal喵
+    environment["CUDA_VISIBLE_DEVICES"] = "-1"
     environment["USE_LIBUV"] = "0"
     environment.pop("RANK", None)
     environment.pop("WORLD_SIZE", None)
@@ -736,32 +741,59 @@ def _run_cpu_training_process(
         }
     )
     processes: list[subprocess.Popen[str]] = []
+    logs: list[tuple[Path, Path, object, object]] = []
+    log_root = Path(tempfile.mkdtemp(prefix="ddp-ranks-"))
+    # 两个 rank 各要一个新解释器（约 0.6GB 工作集），先把本进程里可回收的
+    # 训练中间对象和循环引用收掉，避免父进程峰值叠在子进程上超预算喵
+    gc.collect()
     for rank in range(workers):
         rank_environment = environment.copy()
         rank_environment["RANK"] = str(rank)
         rank_environment["LOCAL_RANK"] = str(rank)
+        stdout_path = log_root / f"rank-{rank}.out"
+        stderr_path = log_root / f"rank-{rank}.err"
+        stdout_handle = stdout_path.open("w", encoding="utf-8")
+        stderr_handle = stderr_path.open("w", encoding="utf-8")
         processes.append(
             subprocess.Popen(
                 [sys.executable, str(script), *command_args, "--worker"],
                 cwd=script.parents[2],
                 env=rank_environment,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdout=stdout_handle,
+                stderr=stderr_handle,
                 text=True,
             )
         )
+        logs.append((stdout_path, stderr_path, stdout_handle, stderr_handle))
+    # 任何一个 rank 提前失败，其余 rank 就会卡在 init_process_group 里干等；
+    # 这里轮询进程状态，发现失败立刻结束其余进程并读回各自的日志喵。
+    while True:
+        codes = [process.poll() for process in processes]
+        if all(code is not None for code in codes):
+            break
+        if any(code is not None and code != 0 for code in codes):
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+            break
+        time.sleep(0.2)
     failures: list[str] = []
     last: subprocess.CompletedProcess[str] | None = None
     for rank, process in enumerate(processes):
-        stdout, stderr = process.communicate()
+        process.wait()
+        stdout_path, stderr_path, stdout_handle, stderr_handle = logs[rank]
+        stdout_handle.close()
+        stderr_handle.close()
+        stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
+        stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
         last = subprocess.CompletedProcess(
             process.args, process.returncode, stdout, stderr
         )
         if process.returncode != 0:
             failures.append(
                 f"rank {rank} 退出 {process.returncode}\n"
-                f"stdout:\n{stdout}\n"
-                f"stderr:\n{stderr}"
+                f"stdout {stdout_path}:\n{stdout}\n"
+                f"stderr {stderr_path}:\n{stderr}"
             )
     if failures:
         raise AssertionError("\n".join(failures))
@@ -771,16 +803,20 @@ def _run_cpu_training_process(
 
 
 def test_train_lora_process_resume_runs_step_two_once(tmp_path: Path) -> None:
-    """两个独立进程应只执行 step 1 和 step 2，恢复时不重复记录喵。"""
+    """两次独立运行应只执行 step 1 和 step 2，恢复时不重复记录喵。
+
+    输入: 临时目录里的微型学生、教师缓存与投影。
+    输出: 无；断言 train.log 的 step 记录与 checkpoint 文件。
+    预期: 两次运行都在本进程内完成，省掉两次 torch 重新导入（各约 1.1GB），
+          覆盖的仍是「独立运行一次 + --resume 再来一次」这条路径喵。
+    """
+    from scripts.train_lora import main
+
     args, output, _, _ = _cpu_smoke_fixture(
         tmp_path, "same_token", _write_tiny_student
     )
-    script = Path(__file__).resolve().parents[1] / "scripts" / "train_lora.py"
-    first = _run_cpu_training_process(
-        script, [*args, "--epochs", "2", "--max-steps", "1"]
-    )
-    second = _run_cpu_training_process(
-        script,
+    first = main([*args, "--epochs", "2", "--max-steps", "1"])
+    second = main(
         [
             *args,
             "--epochs",
@@ -791,8 +827,8 @@ def test_train_lora_process_resume_runs_step_two_once(tmp_path: Path) -> None:
             str(output / "checkpoint-1.safetensors"),
         ]
     )
-    assert first.returncode == 0
-    assert second.returncode == 0
+    assert first == 0
+    assert second == 0
     log = (output / "train.log").read_text(encoding="utf-8")
     assert sum(1 for line in log.splitlines() if line.startswith("step=1 ")) == 1
     assert sum(

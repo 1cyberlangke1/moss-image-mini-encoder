@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+if os.name != "nt":
+    # expandable_segments 只有 Linux 的 CUDA 分配器实现；Windows 上设了只会刷警告喵
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import argparse
 import json
@@ -60,6 +62,7 @@ from moss_small_encoder.train.kaggle_state import (
     upload_state_dataset,
 )
 from moss_small_encoder.train.sharded import TeacherShardCache
+from moss_small_encoder.train import accelerator
 from moss_small_encoder.train.taps import config_layer_count, resolve_taps
 
 
@@ -115,6 +118,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--dtype", choices=("bfloat16", "float32"), default="bfloat16"
+    )
+    parser.add_argument(
+        "--device",
+        choices=("auto", "cuda", "xla", "cpu"),
+        default="auto",
+        help="训练设备；xla 表示 TPU喵",
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--save-every", type=int, default=50)
@@ -175,22 +184,39 @@ def _find_prompts(input_root: Path) -> Path:
 
 def _distributed_context(
     allow_cpu: bool = False,
+    prefer: str = "auto",
 ) -> tuple[int, int, int, torch.device]:
-    """初始化 NCCL 或 Gloo，返回 rank、world、local_rank 与设备喵。"""
+    """初始化进程组，返回 rank、world、local_rank 与设备喵。
+
+    输入:
+        allow_cpu: 允许没有加速器时在 CPU 上跑。
+        prefer: `auto` / `cuda` / `xla` / `cpu`，决定设备解析优先级。
+    输出:
+        `(rank, world_size, local_rank, device)`。
+    预期:
+        XLA(TPU) 走 `xla` 后端与 `torch.device("xla")`；CUDA 走 nccl 并设当前卡；
+        两者都没有且未允许 CPU 时抛错，避免静默在 CPU 上跑满一小时喵。
+    """
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    has_cuda = torch.cuda.device_count() > 0
+    device = accelerator.resolve_device(prefer)
+    if accelerator.is_xla(device):
+        accelerator.ensure_xla_backend()
     if world_size > 1:
-        backend = "nccl" if has_cuda else "gloo"
+        backend = "xla" if accelerator.is_xla(device) else (
+            "nccl" if device.type == "cuda" else "gloo"
+        )
         torch.distributed.init_process_group(backend)
-    if not has_cuda and not allow_cpu:
-        raise RuntimeError("LoRA 训练需要 CUDA T4喵")
-    if has_cuda:
-        torch.cuda.set_device(local_rank)
-        device = torch.device("cuda", local_rank)
-    else:
-        device = torch.device("cpu")
+    if device.type == "cpu" and not allow_cpu:
+        raise RuntimeError("LoRA 训练需要 CUDA 或 XLA 加速器喵")
+    if device.type == "cuda":
+        # WORLD_SIZE 大于可见卡数时不要抛 invalid device ordinal，直接退回 CPU 喵
+        if local_rank >= torch.cuda.device_count():
+            device = torch.device("cpu")
+        else:
+            torch.cuda.set_device(local_rank)
+            device = torch.device("cuda", local_rank)
     return rank, world_size, local_rank, device
 
 
@@ -734,8 +760,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if (
         not args.worker
         and "RANK" not in os.environ
-        and torch.cuda.is_available()
-        and torch.cuda.device_count() > 1
+        and accelerator.device_count(args.device) > 1
     ):
         command = [
             sys.executable,
@@ -743,14 +768,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             "torch.distributed.run",
             "--standalone",
             "--nproc_per_node",
-            str(torch.cuda.device_count()),
+            str(accelerator.device_count(args.device)),
             str(Path(__file__).resolve()),
             *(sys.argv[1:] if argv is None else list(argv)),
             "--worker",
         ]
         return subprocess.run(command).returncode
 
-    rank, world_size, _, device = _distributed_context(args.allow_cpu_smoke)
+    rank, world_size, _, device = _distributed_context(args.allow_cpu_smoke, args.device)
     dtype = {
         "bfloat16": torch.bfloat16,
         "float32": torch.float32,
@@ -1015,10 +1040,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             )
                             else nullcontext()
                         )
-                        with sync_context, torch.autocast(
-                            device_type=device.type,
-                            dtype=dtype,
-                            enabled=amp_enabled,
+                        with sync_context, accelerator.autocast(
+                            device, dtype, amp_enabled
                         ):
                             projected, body_mask = ddp_model(
                                 input_ids,
@@ -1160,8 +1183,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         )
                         else nullcontext()
                     )
-                    with sync_context, torch.autocast(
-                        device_type=device.type, dtype=dtype, enabled=amp_enabled
+                    with sync_context, accelerator.autocast(
+                        device, dtype, amp_enabled
                     ):
                         projected = ddp_model(
                             input_ids,

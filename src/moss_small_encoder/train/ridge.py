@@ -314,6 +314,7 @@ class RidgeAccumulator:
         d_out: int,
         drop_first: int = 1,
         device: str | None = None,
+        accum_dtype: torch.dtype = torch.float64,
     ) -> None:
         if drop_first < 0:
             raise ValueError(f"drop_first 必须 >= 0，得到 {drop_first}")
@@ -324,12 +325,13 @@ class RidgeAccumulator:
         # 累加器用 float64（防百万级求和漂移）；GEMM 用 fp32——
         # fp16 特征本身只有 10 位尾数，fp32 GEMM + fp64 累加足够。
         d = self.device
-        self.xx = torch.zeros(d_in, d_in, dtype=torch.float64, device=d)
-        self.xy = torch.zeros(d_in, d_out, dtype=torch.float64, device=d)
-        self.sx = torch.zeros(d_in, dtype=torch.float64, device=d)
-        self.sy = torch.zeros(d_out, dtype=torch.float64, device=d)
-        self.sx2 = torch.zeros(d_in, dtype=torch.float64, device=d)
-        self.sy2 = torch.zeros(d_out, dtype=torch.float64, device=d)
+        self.accum_dtype = accum_dtype
+        self.xx = torch.zeros(d_in, d_in, dtype=accum_dtype, device=d)
+        self.xy = torch.zeros(d_in, d_out, dtype=accum_dtype, device=d)
+        self.sx = torch.zeros(d_in, dtype=accum_dtype, device=d)
+        self.sy = torch.zeros(d_out, dtype=accum_dtype, device=d)
+        self.sx2 = torch.zeros(d_in, dtype=accum_dtype, device=d)
+        self.sy2 = torch.zeros(d_out, dtype=accum_dtype, device=d)
         self.n = 0
         # prepare() 之后填：归一化相关矩阵与标准化用的均值/方差。
         # 归一化与 λ 无关，扫 12 个 λ 只需要算一次；同时释放原始 xx/xy 降低峰值。
@@ -425,11 +427,16 @@ class RidgeAccumulator:
         self._accumulate(xt, yt)
 
     def _accumulate(self, xt: torch.Tensor, yt: torch.Tensor) -> None:
-        """把已剔除 sink 的张量累加进统计量，GEMM 用 fp32喵。"""
+        """把已剔除 sink 的张量累加进统计量，GEMM 用 fp32喵。
+
+        输入/输出: 两块已剔除 sink 的 `[tokens, d]` 张量；无返回值喵。
+        预期: 精度由 `self.accum_dtype` 决定——GPU 用 fp64 防求和漂移，
+              TPU 用 fp32（XLA 没有 fp64），求解前再整体升到主机 fp64喵。
+        """
         xt = xt.float()
         yt = yt.float()
-        self.xx += (xt.T @ xt).to(torch.float64)
-        self.xy += (xt.T @ yt).to(torch.float64)
+        self.xx += (xt.T @ xt).to(self.accum_dtype)
+        self.xy += (xt.T @ yt).to(self.accum_dtype)
         # 统计量按块归约：块内 fp32 求和，块结果再进 fp64。
         # 直接写 .sum(0, dtype=torch.float64) 会把上亿个元素逐个转成 fp64 再相加，
         # 而消费级 GPU 的 fp64 只有 fp32 的 1/64（RTX 4060 约 230 GFLOPS），
@@ -442,37 +449,52 @@ class RidgeAccumulator:
         self.n += xt.shape[0]
         del xt, yt
 
-    @staticmethod
-    def _chunked_sum(x: torch.Tensor, chunk: int = 8192) -> torch.Tensor:
-        """按块求列和，块结果累进 fp64。
+    def _chunked_sum(self, x: torch.Tensor, chunk: int = 8192) -> torch.Tensor:
+        """按块求列和，块结果累进 `accum_dtype`。
 
         Args:
             x: `[tokens, dim]`，fp32。
             chunk: 每块行数，控制块内 fp32 求和的误差累积。
 
         Returns:
-            `[dim]` float64。
+            `[dim]`，dtype 与累加器一致。
         """
-        total = torch.zeros(x.shape[1], dtype=torch.float64, device=x.device)
+        total = torch.zeros(x.shape[1], dtype=self.accum_dtype, device=x.device)
         for start in range(0, x.shape[0], chunk):
-            total += x[start : start + chunk].sum(0).to(torch.float64)
+            total += x[start : start + chunk].sum(0).to(self.accum_dtype)
         return total
 
-    @staticmethod
-    def _chunked_sum_squares(x: torch.Tensor, chunk: int = 8192) -> torch.Tensor:
-        """按块求列平方和，块结果累进 fp64。
+    def _chunked_sum_squares(self, x: torch.Tensor, chunk: int = 8192) -> torch.Tensor:
+        """按块求列平方和，块结果累进 `accum_dtype`。
 
         Args:
             x: `[tokens, dim]`，fp32。
             chunk: 每块行数；块内先物化平方再求和，块越小峰值显存越低。
 
         Returns:
-            `[dim]` float64。
+            `[dim]`，dtype 与累加器一致。
         """
-        total = torch.zeros(x.shape[1], dtype=torch.float64, device=x.device)
+        total = torch.zeros(x.shape[1], dtype=self.accum_dtype, device=x.device)
         for start in range(0, x.shape[0], chunk):
-            total += x[start : start + chunk].square().sum(0).to(torch.float64)
+            total += x[start : start + chunk].square().sum(0).to(self.accum_dtype)
         return total
+
+    def _to_host_fp64(self) -> None:
+        """把六个统计量迁到主机内存并升到 fp64喵。
+
+        输入: 无（用已累加的统计量）。
+        输出: 无；`xx/xy/sx/sy/sx2/sy2` 变成 CPU 上的 fp64 张量。
+        预期: 只在 `accum_dtype` 不是 fp64 时动作，即 TPU/CPU 低精度累加之后；
+              先 `.cpu()` 再 `.double()`，因为 XLA 设备上没有 fp64 运算喵。
+        """
+        if self.accum_dtype == torch.float64:
+            return
+        for name in ("xx", "xy", "sx", "sy", "sx2", "sy2"):
+            tensor = getattr(self, name)
+            if tensor is not None:
+                setattr(self, name, tensor.detach().to("cpu").double())
+        # 求解阶段全部在主机上做，设备字段跟着改成 cpu 保持一致喵
+        self.device = "cpu"
 
     def prepare(self) -> None:
         """把累加器归一化成与 λ 无关的相关矩阵（只算一次）。
@@ -495,6 +517,8 @@ class RidgeAccumulator:
             return
         if self.n == 0:
             raise ValueError("没有累加到任何 token")
+        # TPU 累加用 fp32，求解前统一搬到主机 fp64，规避 XLA 上的 fp64 不支持喵
+        self._to_host_fp64()
         n = self.n
         mx, my = self.sx / n, self.sy / n
         sdx = torch.sqrt(torch.clamp(self.sx2 / n - mx * mx, min=1e-24))
@@ -669,6 +693,8 @@ def load_accumulator(
             accumulator.sx2 = torch.from_numpy(data["sx2"]).to(target)
             accumulator.sy2 = torch.from_numpy(data["sy2"]).to(target)
             accumulator.n = int(data["n"])
+            # 跟着文件里的精度走：TPU 存的是 fp32，读回后不能再按 fp64 累加喵
+            accumulator.accum_dtype = accumulator.xx.dtype
             if "sink" in data:
                 accumulator.sink = np.asarray(data["sink"], dtype=np.float32)
     except (KeyError, OSError, ValueError, EOFError, zipfile.BadZipFile):
