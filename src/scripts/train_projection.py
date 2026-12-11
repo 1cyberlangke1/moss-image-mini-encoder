@@ -303,6 +303,35 @@ def _iter_bounded_batches(
             stack.append((low, middle))
 
 
+def balance_by_tokens(
+    prompt_indices: Sequence[int],
+    lengths: Sequence[int],
+    world_size: int,
+) -> list[list[int]]:
+    """按累计 token 量把一回合的 prompt 分给各 rank喵。
+
+    输入:
+        prompt_indices: 本回合要处理的 prompt 下标，保持原顺序。
+        lengths: 每个 prompt 的 token 数，按 prompt 下标索引。
+        world_size: rank 数，必须为正。
+    输出:
+        长度等于 `world_size` 的列表，第 r 项是 rank r 分到的 prompt 下标喵。
+    预期:
+        贪心分配：每个 prompt 交给当前累计 token 最少的 rank。语料按长度降序，
+        连续切分会让 rank0 全是长句、rank1 全是短句，rank1 在 `all_gather` 上
+        等满 1800 秒就超时；交替分配让两 rank 负载接近相等喵。
+    """
+    if world_size <= 0:
+        raise ValueError("world_size 必须为正喵")
+    buckets: list[list[int]] = [[] for _ in range(world_size)]
+    loads = [0] * world_size
+    for index in prompt_indices:
+        target = min(range(world_size), key=lambda rank: loads[rank])
+        buckets[target].append(index)
+        loads[target] += int(lengths[index])
+    return buckets
+
+
 def choose_batch_budget(
     candidates: Sequence[int],
     peaks: Mapping[int, int | None],
@@ -1178,6 +1207,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         attention_heads_count = attention_heads(student) if student is not None else 32
+        # numpy 数组取元素会得到 0-d 数组，先转成 Python 列表再参与分配喵
+        length_lookup = [int(value) for value in np.asarray(lengths).reshape(-1)]
 
         def _report_split(size: int, width: int, elements: int) -> None:
             """打印拆批证据：真实宽度、元素数、预算喵。"""
