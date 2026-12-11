@@ -25,8 +25,6 @@ from typing import Mapping
 
 import torch
 import torch.nn.functional as F
-from comfy_kitchen.backends.eager.quantization import dequantize_int8_convrot_weight
-from comfy_kitchen.tensor import AsymW4A8Int8Layout, QuantizedTensor
 
 # 由 comfy_quant blob 里的 format 字段标识。
 QUANT_FORMAT = "asym_w4a8_int8"
@@ -117,6 +115,8 @@ def build_asym_w4a8(
     config = read_quant_blob(tensors[f"{prefix}.comfy_quant"])
     if config.get("format") != QUANT_FORMAT:
         raise ValueError(f"{prefix}: 期望 {QUANT_FORMAT}，实际 {config.get('format')}")
+    # 只有量化路径才需要 comfy_kitchen；bf16 推理不该被这个依赖挡住喵
+    from comfy_kitchen.tensor import AsymW4A8Int8Layout, QuantizedTensor
 
     qdata = tensors[f"{prefix}.weight"].to(device)
     s_rel = tensors[f"{prefix}.weight_s_rel"].to(device)
@@ -266,6 +266,11 @@ class Int8Embedding(torch.nn.Module):
         rows = self.weight[flat]
         scale = self.scale[flat]
         if self.convrot:
+            # 逆旋转实现只在 convrot 量化权重上需要，按需导入避免拖累 bf16 路径喵
+            from comfy_kitchen.backends.eager.quantization import (
+                dequantize_int8_convrot_weight,
+            )
+
             out = dequantize_int8_convrot_weight(rows, scale, self.convrot_groupsize)
         else:
             out = rows.to(torch.float32) * scale
