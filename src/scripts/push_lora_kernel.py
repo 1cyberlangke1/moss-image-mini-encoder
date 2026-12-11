@@ -52,6 +52,7 @@ REPO_DIR = Path("/kaggle/working/moss-image-mini-encoder")
 SOURCE_OVERLAY = {source_overlay!r}
 RUNTIME_PACKAGES = json.loads({runtime_packages!r})
 TRAIN_ARGS = json.loads({train_args!r})
+SWEEP = json.loads({sweep!r})
 CPU_WORLD_SIZE = {cpu_world_size!r}
 PROJECTION = {projection!r}
 D_IN = {d_in!r}
@@ -188,6 +189,38 @@ def main() -> int:
         "--projection", str(adapter), "--moss-model", str(moss_dir), *TRAIN_ARGS,
     ]
     train_script = str(REPO_DIR / "src" / "scripts" / "train_lora.py")
+    if SWEEP:
+        for index, cfg in enumerate(SWEEP):
+            argv = list(train_argv)
+
+            def _set(flag, value, _argv=argv):
+                _argv[_argv.index(flag) + 1] = str(value)
+
+            _set("--batch-tokens", cfg["batch_tokens"])
+            _set("--max-batch-prompts", cfg["max_batch_prompts"])
+            _set("--max-padded-tokens", cfg["max_padded_tokens"])
+            _set("--grad-accum", cfg["grad_accum"])
+            _set("--output-dir", f"/kaggle/working/sweep_{{index}}")
+            if "--max-steps" in argv:
+                _set("--max-steps", cfg["max_steps"])
+            else:
+                argv.extend(["--max-steps", str(cfg["max_steps"])])
+            if cfg.get("limit_from") and "--limit-from" in argv:
+                _set("--limit-from", cfg["limit_from"])
+            print(f"[sweep] START {{index}} {{cfg}}喵", flush=True)
+            _run([sys.executable, "-u", train_script, *argv])
+            log = Path(f"/kaggle/working/sweep_{{index}}") / "train.log"
+            rates = []
+            if log.is_file():
+                for line in log.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if "tok/s=" in line:
+                        try:
+                            rates.append(float(line.split("tok/s=")[1].split()[0]))
+                        except (ValueError, IndexError):
+                            continue
+            mean = sum(rates) / len(rates) if rates else 0.0
+            print(f"[sweep] RESULT {{index}} {{cfg}} mean_tok_s={{mean:.1f}} n={{len(rates)}}喵", flush=True)
+        return 0
     if CPU_WORLD_SIZE > 1:
         _run(
             [sys.executable, "-m", "torch.distributed.run", "--standalone",
@@ -256,6 +289,17 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=0, help="只跑这么多步就停喵")
     parser.add_argument("--rank", type=int, default=32)
     parser.add_argument("--alpha", type=int, default=32)
+    parser.add_argument(
+        "--sweep-batch-tokens",
+        default="",
+        help="逗号分隔的 batch-tokens 列表；给了就在一个 kernel 里逐档跑并报均值吞吐喵",
+    )
+    parser.add_argument("--sweep-steps", type=int, default=8)
+    parser.add_argument(
+        "--sweep-max-prompts",
+        default="",
+        help="与 --sweep-batch-tokens 一一对应的条数上限列表喵",
+    )
     parser.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
     parser.add_argument("--cpu-world-size", type=int, default=1, help="CPU 用 torchrun 起几个进程喵")
     parser.add_argument("--dry-run", action="store_true")
@@ -292,6 +336,46 @@ def _train_args(args: argparse.Namespace) -> list[str]:
     return argv
 
 
+def _sweep_plan(args: argparse.Namespace) -> list[dict]:
+    """把 `--sweep-batch-tokens` 展开成逐档配置喵。
+
+    输入:
+        args: 命令行参数，含 sweep_batch_tokens 与固定的并发参数。
+    输出:
+        配置字典列表；未给扫描列表时返回空列表。
+    预期:
+        每档只改 batch_tokens，其余并发参数保持一致，便于横向比较吞吐喵。
+    """
+    numbers = [
+        int(value.strip())
+        for value in str(args.sweep_batch_tokens or "").split(",")
+        if value.strip()
+    ]
+    prompt_caps = [
+        int(value.strip())
+        for value in str(getattr(args, "sweep_max_prompts", "") or "").split(",")
+        if value.strip()
+    ]
+    plan: list[dict] = []
+    for index, number in enumerate(numbers):
+        prompts = (
+            prompt_caps[index]
+            if index < len(prompt_caps)
+            else args.max_batch_prompts
+        )
+        plan.append(
+            {
+                "batch_tokens": number,
+                "max_batch_prompts": prompts,
+                "max_padded_tokens": args.max_padded_tokens,
+                "grad_accum": args.grad_accum,
+                "max_steps": args.sweep_steps,
+                "limit_from": args.limit_from,
+            }
+        )
+    return plan
+
+
 def _current_account() -> str:
     """从 kaggle CLI 配置读账号，兼容 `- username: x` 前缀喵。"""
     executable = ROOT / ".venv" / "Scripts" / "kaggle.exe"
@@ -315,6 +399,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         source_overlay=overlay,
         runtime_packages=json.dumps(list(RUNTIME_PACKAGES)),
         train_args=json.dumps(_train_args(args), ensure_ascii=False),
+        sweep=json.dumps(_sweep_plan(args), ensure_ascii=False),
         d_in=args.d_in,
         d_out=args.d_out,
         taps=args.taps,
