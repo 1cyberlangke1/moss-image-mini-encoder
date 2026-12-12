@@ -595,7 +595,7 @@ def _align_batch(
     return torch.cat(rows, dim=0)
 
 
-def _iter_teacher_reads(cache, batches, drop_first: bool = False, offset: int = 0):
+def _iter_teacher_reads(cache, batches, drop_first: bool = False, offset: int = 0, index_map=None):
     """按批顺序预读教师特征，让磁盘读取与上一批计算重叠喵。
 
     输入:
@@ -603,6 +603,8 @@ def _iter_teacher_reads(cache, batches, drop_first: bool = False, offset: int = 
         batches: 已切好的批列表，里面的下标是「相对当前子集」的本地下标。
         drop_first: 是否丢弃每条 prompt 的 token 0。
         offset: 本地下标到全局 prompt 下标的偏移；取尾部子集时非零喵。
+        index_map: 可选全局下标表；给了就按 `index_map[本地下标]` 读取，
+            用于等距块采样这种非连续子集喵。
     输出:
         逐批产出 `[tokens, d_out]` float32 numpy 数组。
     预期:
@@ -615,6 +617,10 @@ def _iter_teacher_reads(cache, batches, drop_first: bool = False, offset: int = 
 
     def read(batch):
         """把本地批下标平移到全局下标后再读教师特征喵。"""
+        if index_map is not None:
+            return cache.read_prompts(
+                [int(index_map[index]) for index in batch], drop_first
+            )
         return cache.read_prompts([int(index) + offset for index in batch], drop_first)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -723,6 +729,51 @@ def _load_rows(prompts_path: Path) -> list[dict]:
     return rows
 
 
+def sample_block_indices(
+    total: int,
+    *,
+    limit: int | None,
+    block: int = 1,
+    stride: int = 0,
+) -> list[int]:
+    """等距抽取连续块，块内相邻、块间铺满全语料喵。
+
+    输入:
+        total: 语料总行数。
+        limit: 最多抽多少行；None 表示全要。
+        block: 每块连续多少行，必须为正。
+        stride: 块起点之间的行距；0 表示按 total/limit 自动铺满全语料。
+    输出:
+        原始语料行下标列表，顺序保持升序，长度不超过 limit。
+    预期:
+        块内连续以保留相邻 prompt 的长度相近性，块间等距让样本覆盖
+        从头到尾的长度分布；步长小于块长会重叠重复抽样，直接报错喵。
+    """
+    if total < 0:
+        raise ValueError("total 必须非负喵")
+    if block <= 0:
+        raise ValueError("block 必须为正喵")
+    if stride < 0:
+        raise ValueError("stride 必须非负喵")
+    if stride > 0 and stride < block:
+        raise ValueError("stride 不能小于 block喵")
+    cap = total if limit is None else max(0, min(int(limit), total))
+    if cap == 0:
+        return []
+    if stride == 0:
+        if limit is None:
+            stride = block
+        else:
+            stride = max(block, (total * block + cap - 1) // cap)
+    indices: list[int] = []
+    start = 0
+    while start < total and len(indices) < cap:
+        take = min(block, total - start, cap - len(indices))
+        indices.extend(range(start, start + take))
+        start += stride
+    return indices
+
+
 def _projection_state_identity(
     corpus_fingerprint: str,
     args: argparse.Namespace,
@@ -756,6 +807,8 @@ def _projection_state_identity(
         "dtype": args.dtype,
         "world_size": world_size,
         "limit_prompts": args.limit_prompts,
+        "limit_block": int(getattr(args, "limit_block", 1)),
+        "limit_stride": int(getattr(args, "limit_stride", 0)),
         "max_batch_tokens": args.max_batch_tokens,
         "max_batch_prompts": args.max_batch_prompts,
         "max_padded_tokens": args.max_padded_tokens,
@@ -984,6 +1037,18 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         help="--limit-prompts 从语料头部还是尾部取值；尾部是最短样本喵",
     )
     parser.add_argument(
+        "--limit-block",
+        type=int,
+        default=1,
+        help="等距块采样的每块连续行数，1 表示沿用 head/tail 连续切片喵",
+    )
+    parser.add_argument(
+        "--limit-stride",
+        type=int,
+        default=0,
+        help="等距块采样的块起点行距，0 表示按 --limit-prompts 自动铺满全语料喵",
+    )
+    parser.add_argument(
         "--output", type=Path, default=Path("output/projection.safetensors")
     )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -1002,6 +1067,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         parser.error("--state-dataset 必须是 owner/slug喵")
     if not 0 < args.auto_batch_fraction <= 1:
         parser.error("--auto-batch-fraction 必须在 (0, 1] 内喵")
+    if args.limit_block <= 0:
+        parser.error("--limit-block 必须为正喵")
+    if args.limit_stride < 0:
+        parser.error("--limit-stride 必须非负喵")
+    if args.limit_stride > 0 and args.limit_stride < args.limit_block:
+        parser.error("--limit-stride 不能小于 --limit-block喵")
     if args.max_padded_tokens == 0:
         args.max_padded_tokens = 2 * args.max_batch_tokens
     return args
@@ -1051,10 +1122,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     num_layers = config_layer_count(model_config)
     prompts_path = args.prompts or _find_prompts(args.input_root)
-    rows = _load_rows(prompts_path)
+    all_rows = _load_rows(prompts_path)
+    rows = all_rows
     prompt_offset = 0
+    sample_indices: list[int] | None = None
     if args.limit_prompts is not None:
-        if args.limit_from == "tail":
+        if args.limit_block > 1:
+            sample_indices = sample_block_indices(
+                len(all_rows),
+                limit=int(args.limit_prompts),
+                block=int(args.limit_block),
+                stride=int(args.limit_stride),
+            )
+            rows = [all_rows[index] for index in sample_indices]
+        elif args.limit_from == "tail":
             prompt_offset = max(0, len(rows) - int(args.limit_prompts))
             rows = rows[prompt_offset:]
         else:
@@ -1070,7 +1151,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.limit_prompts is not None:
             if args.limit_prompts > cache.n_prompts:
                 raise ValueError("--limit-prompts 超过教师缓存 prompt 数喵")
-        lengths = cache.lengths[prompt_offset : prompt_offset + len(rows)]
+        lengths = (
+            cache.lengths[sample_indices]
+            if sample_indices is not None
+            else cache.lengths[prompt_offset : prompt_offset + len(rows)]
+        )
         print(
             f"[projection] rank{rank}/{world_size} teacher "
             f"n_prompts={cache.n_prompts} "
@@ -1242,7 +1327,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             round_started = time.perf_counter()
             if mine:
                 teacher_reader = _iter_teacher_reads(
-                    cache, mine, drop_first=False, offset=prompt_offset
+                    cache, mine, drop_first=False, offset=prompt_offset,
+                    index_map=sample_indices,
                 )
                 prepared = _iter_bounded_batches(
                     _iter_prepared_batches(

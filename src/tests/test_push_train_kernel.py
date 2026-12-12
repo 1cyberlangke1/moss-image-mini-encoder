@@ -282,6 +282,26 @@ def test_runner_embeds_auto_batch_args():
     assert "--auto-batch" in runner
 
 
+def test_runner_embeds_block_sample_args():
+    """等距块采样参数必须写进 Kernel 脚本并透传给投影入口喵。"""
+    runner = render_runner(
+        student="Qwen/Qwen3.5-0.8B",
+        output="/kaggle/working/projection.safetensors",
+        ridge_lambda=10000.0,
+        max_batch_tokens=16384,
+        max_batch_prompts=64,
+        checkpoint_every=100,
+        limit_prompts=1200,
+        runtime_packages=["transformers==5.21.0"],
+        limit_block=8,
+        limit_stride=0,
+    )
+    assert '"limit_block": 8' in runner
+    assert '"limit_stride": 0' in runner
+    assert "--limit-block" in runner
+    assert "--limit-stride" in runner
+
+
 def test_runner_has_no_account_and_keeps_args():
     runner = render_runner(
         student="Qwen/Qwen3.5-0.8B",

@@ -201,6 +201,8 @@ def _projection_sweep() -> int:
         "--round-batches", str(PROJECTION_ARGS.get("round_batches", 400)),
         "--limit-prompts", str(SWEEP_LIMIT),
         "--limit-from", SWEEP_LIMIT_FROM,
+        "--limit-block", str(PROJECTION_ARGS.get("limit_block", 1)),
+        "--limit-stride", str(PROJECTION_ARGS.get("limit_stride", 0)),
     ]
     for index, config in enumerate(PROJECTION_SWEEP, start=1):
         print(
@@ -334,6 +336,8 @@ def main() -> int:
     if PROJECTION_ARGS.get("limit_prompts") is not None:
         argv += ["--limit-prompts", str(PROJECTION_ARGS["limit_prompts"])]
         argv += ["--limit-from", str(PROJECTION_ARGS.get("limit_from", "head"))]
+        argv += ["--limit-block", str(PROJECTION_ARGS.get("limit_block", 1))]
+        argv += ["--limit-stride", str(PROJECTION_ARGS.get("limit_stride", 0))]
     if PROJECTION_ARGS.get("auto_batch"):
         argv += [
             "--auto-batch",
@@ -567,6 +571,8 @@ def render_runner(
     cpu_world_size: int = 0,
     round_batches: int = 400,
     limit_from: str = "head",
+    limit_block: int = 1,
+    limit_stride: int = 0,
     device: str = "auto",
     entry: str = "projection",
     projection_sweep: Sequence[dict] = (),
@@ -601,6 +607,8 @@ def render_runner(
             "state_upload_every": state_upload_every,
             "round_batches": int(round_batches),
             "limit_from": str(limit_from),
+            "limit_block": int(limit_block),
+            "limit_stride": int(limit_stride),
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -768,6 +776,18 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--limit-from", choices=("head", "tail"), default="head"
     )
     parser.add_argument(
+        "--limit-block",
+        type=int,
+        default=1,
+        help="等距块采样的每块连续行数，1 表示沿用 head/tail 连续切片喵",
+    )
+    parser.add_argument(
+        "--limit-stride",
+        type=int,
+        default=0,
+        help="等距块采样的块起点行距，0 表示按 --limit-prompts 自动铺满全语料喵",
+    )
+    parser.add_argument(
         "--auto-batch",
         action="store_true",
         help="启动时按显存探测最大可行 batch 预算喵",
@@ -799,6 +819,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         parser.error("--ridge-lambda 必须非负喵")
     if args.state_upload_every < 0:
         parser.error("--state-upload-every 必须非负喵")
+    if args.limit_block <= 0:
+        parser.error("--limit-block 必须为正喵")
+    if args.limit_stride < 0:
+        parser.error("--limit-stride 必须非负喵")
+    if args.limit_stride > 0 and args.limit_stride < args.limit_block:
+        parser.error("--limit-stride 不能小于 --limit-block喵")
     if args.state_dataset and "/" not in args.state_dataset:
         parser.error("--state-dataset 必须是 owner/slug喵")
     if not 0 < args.auto_batch_fraction <= 1:
@@ -885,6 +911,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         checkpoint_every=args.checkpoint_every,
         limit_prompts=args.limit_prompts,
         limit_from=args.limit_from,
+        limit_block=args.limit_block,
+        limit_stride=args.limit_stride,
         runtime_packages=packages,
         dtype=args.dtype,
         max_padded_tokens=args.max_padded_tokens,
