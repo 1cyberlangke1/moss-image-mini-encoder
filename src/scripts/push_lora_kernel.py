@@ -348,6 +348,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         help="每几次 checkpoint 上传一次断点喵",
     )
     parser.add_argument(
+        "--extra-dataset",
+        action="append",
+        default=[],
+        help="额外挂载的 Kaggle Dataset（owner/slug），可重复；投影产物从这里进 Kernel喵",
+    )
+    parser.add_argument(
         "--runtime-dataset",
         default="",
         help="环境数据集（owner/slug），只含 runtime.bin；给了就用它里面的依赖训喵",
@@ -453,6 +459,35 @@ def _current_account() -> str:
     raise RuntimeError("kaggle config view 里没有 username喵")
 
 
+def _dataset_sources(
+    account: str,
+    extra: Sequence[str],
+    *,
+    state: str = "",
+    runtime: str = "",
+) -> list[str]:
+    """拼出 Kernel 的 `dataset_sources`：固定三件套 → 额外 → 断点集 → 环境集喵。
+
+    输入:
+        account: Kaggle 账号名，用于拼语料/教师/done 的引用。
+        extra: 额外数据集引用（owner/slug），例如投影产物数据集喵。
+        state: 跨会话断点数据集引用；不挂进 sources 就没有写权限，Kernel 内
+            上传断点会拿到 401 Unauthorized喵。
+        runtime: 环境数据集引用，顺序排在断点集之后喵。
+    输出:
+        去重保序后的引用列表喵。
+    预期:
+        Kaggle 会拒收重复数据集引用，这里按首次出现保留顺序去重喵。
+    """
+    fixed = [f"{account}/{slug}" for slug in (CORPUS_SLUG, *TEACHER_PARTS, DONE_SLUG)]
+    sources: list[str] = []
+    for raw in [*fixed, *extra, state, runtime]:
+        ref = str(raw).strip()
+        if ref and ref not in sources:
+            sources.append(ref)
+    return sources
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """生成暂存目录并按需推送喵。"""
     args = _parse_args(argv)
@@ -482,11 +517,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         cpu_world_size=args.cpu_world_size,
         runtime_dataset=args.runtime_dataset,
     )
-    sources = [
-        f"{account}/{slug}" for slug in (CORPUS_SLUG, *TEACHER_PARTS, DONE_SLUG)
-    ]
-    if args.runtime_dataset:
-        sources.append(args.runtime_dataset)
+    sources = _dataset_sources(
+        account,
+        list(args.extra_dataset),
+        state=args.state_dataset,
+        runtime=args.runtime_dataset,
+    )
     metadata = {
         "id": f"{account}/{args.kernel_slug}",
         "title": args.kernel_slug.replace("-", " "),

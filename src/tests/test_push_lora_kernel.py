@@ -16,7 +16,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from push_lora_kernel import RUNNER_TEMPLATE, _parse_args, _sweep_plan, _train_args
+from push_lora_kernel import (
+    RUNNER_TEMPLATE,
+    _dataset_sources,
+    _parse_args,
+    _sweep_plan,
+    _train_args,
+)
 
 
 def _base(extra: list[str] | None = None) -> list[str]:
@@ -80,6 +86,38 @@ def test_sweep_plan_pairs_batch_tokens_with_prompt_caps():
 
 def test_sweep_plan_empty_without_sweep_flag():
     assert _sweep_plan(_parse_args(_base())) == []
+
+
+def test_dataset_sources_append_extra_datasets():
+    """额外数据集必须挂在固定三件套之后，否则投影根本进不到 Kernel喵。"""
+    sources = _dataset_sources("alice", ["alice/qwen08-proj-full-out"])
+    assert sources[0] == "alice/moss-corpus"
+    assert sources[-1] == "alice/qwen08-proj-full-out"
+    assert len(sources) == 16
+
+
+def test_dataset_sources_dedupe_repeated_extra():
+    """重复挂同一个数据集会被 Kaggle 拒，必须先去重喵。"""
+    sources = _dataset_sources("alice", ["alice/moss-corpus", "alice/extra"])
+    assert sources.count("alice/moss-corpus") == 1
+    assert sources.count("alice/extra") == 1
+    assert len(sources) == 16
+
+
+def test_dataset_sources_attach_state_dataset():
+    """断点集必须挂进 `dataset_sources` 才有写权限，否则 Kernel 内上传 401喵。"""
+    sources = _dataset_sources("alice", [], state="alice/lora-state")
+    assert "alice/lora-state" in sources
+    assert sources[-1] == "alice/lora-state"
+    assert len(sources) == 16
+
+
+def test_dataset_sources_attach_runtime_dataset():
+    """环境数据集同样要挂进 sources，顺序在断点集之后喵。"""
+    sources = _dataset_sources(
+        "alice", [], state="alice/lora-state", runtime="alice/runtime-set"
+    )
+    assert sources[-2:] == ["alice/lora-state", "alice/runtime-set"]
 
 
 def test_runner_template_bootstraps_runtime_environment():

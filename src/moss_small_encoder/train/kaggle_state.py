@@ -41,8 +41,13 @@ def download_state_dataset(
         print(f"[{label}] 本地已有断点，跳过下载 {handle}喵", flush=True)
         return
     slug = handle.split("/", 1)[-1]
-    mounted = Path(input_root) / slug
-    if mounted.is_dir():
+    owner = handle.split("/", 1)[0]
+    root = Path(input_root)
+    # 新版数据集挂载在 `input/datasets/<owner>/<slug>`，老会话才是 `input/<slug>`；
+    # 只认老路径会让每次续训都退回 kagglehub 下载，断点读不到就白烧一整轮喵。
+    candidates = (root / slug, root / "datasets" / owner / slug)
+    mounted = next((path for path in candidates if path.is_dir()), None)
+    if mounted is not None:
         source = mounted
         source_kind = "挂载"
     else:
@@ -80,7 +85,7 @@ def upload_state_dataset(
     note: str,
     *,
     label: str,
-) -> None:
+) -> bool:
     """把当前断点目录上传成 Kaggle Dataset 新版本喵。
 
     Args:
@@ -90,16 +95,27 @@ def upload_state_dataset(
         label: 日志前缀喵。
 
     Returns:
-        None喵。
+        True 表示上传成功；False 表示镜像失败喵。
 
     Expected:
         数据集新增一个版本；只应由单个 rank 调用，避免并发写同一数据集喵。
+        镜像只是跨会话续训的便利手段，凭证过期（Kernel 内实测 401）时
+        必须只告警、返回 False，**不能**把已经跑完的训练进程打死喵。
     """
     import kagglehub
 
-    kagglehub.dataset_upload(
-        handle,
-        str(Path(state_dir)),
-        version_notes=note,
-    )
+    try:
+        kagglehub.dataset_upload(
+            handle,
+            str(Path(state_dir)),
+            version_notes=note,
+        )
+    except Exception as error:  # noqa: BLE001 - 镜像失败不能中断训练
+        print(
+            f"[{label}] 断点上传失败 {handle}（{type(error).__name__}），"
+            f"本地断点仍保留喵",
+            flush=True,
+        )
+        return False
     print(f"[{label}] 断点已上传 {handle}：{note}喵", flush=True)
+    return True
