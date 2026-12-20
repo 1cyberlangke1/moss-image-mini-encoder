@@ -1,6 +1,6 @@
 {
   "last_node_id": 10,
-  "last_link_id": 9,
+  "last_link_id": 10,
   "nodes": [
     {
       "id": 1,
@@ -87,7 +87,8 @@
           "name": "CLIP",
           "type": "CLIP",
           "links": [
-            3
+            3,
+            10
           ],
           "slot_index": 0
         }
@@ -96,15 +97,13 @@
         "Node name for S&R": "MossCLIPLoader"
       },
       "widgets_values": [
-        "qwen3.5_08b_bf16.safetensors",
+        "qwen3.5_08b_merged_lora.safetensors",
         "moss_image",
-        "gemma3-270m-lora_linear.safetensors",
+        "qwen3.5-0.8b_projection_lora.safetensors",
         "default",
-        "none",
-        "D:\\Git_Repository\\moss-image-mini-encoder\\models\\gemma-3-270m-lora",
-        "D:\\Git_Repository\\moss-image-mini-encoder\\models\\qwen3.5-0.8b\\tokenizer.json"
+        "none"
       ],
-      "title": "文本编码器（0.8B + 投影）"
+      "title": "文本编码器（0.8B LoRA merged + 投影）"
     },
     {
       "id": 4,
@@ -132,8 +131,7 @@
           "name": "CONDITIONING",
           "type": "CONDITIONING",
           "links": [
-            4,
-            5
+            4
           ],
           "slot_index": 0
         }
@@ -144,6 +142,45 @@
       "title": "提示词",
       "widgets_values": [
         "蔚蓝档案的鬼方カヨコ蹲在巷子里喂流浪猫"
+      ]
+    },
+    {
+      "id": 5,
+      "type": "CLIPTextEncode",
+      "pos": [
+        470,
+        290
+      ],
+      "size": [
+        420,
+        160
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 10
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            5
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "title": "负向提示词",
+      "widgets_values": [
+        ""
       ]
     },
     {
@@ -158,7 +195,7 @@
         90
       ],
       "flags": {},
-      "order": 4,
+      "order": 5,
       "mode": 0,
       "inputs": [
         {
@@ -197,7 +234,7 @@
         110
       ],
       "flags": {},
-      "order": 5,
+      "order": 6,
       "mode": 0,
       "inputs": [],
       "outputs": [
@@ -231,7 +268,7 @@
         260
       ],
       "flags": {},
-      "order": 6,
+      "order": 7,
       "mode": 0,
       "inputs": [
         {
@@ -290,7 +327,7 @@
         50
       ],
       "flags": {},
-      "order": 7,
+      "order": 8,
       "mode": 0,
       "inputs": [
         {
@@ -331,7 +368,7 @@
         420
       ],
       "flags": {},
-      "order": 8,
+      "order": 9,
       "mode": 0,
       "inputs": [
         {
@@ -345,7 +382,7 @@
         "Node name for S&R": "SaveImage"
       },
       "widgets_values": [
-        "moss-lora-gemma"
+        "moss-lora-qwen08-merged"
       ]
     }
   ],
@@ -384,7 +421,7 @@
     ],
     [
       5,
-      4,
+      5,
       0,
       8,
       2,
@@ -421,6 +458,14 @@
       10,
       0,
       "IMAGE"
+    ],
+    [
+      10,
+      3,
+      0,
+      5,
+      0,
+      "CLIP"
     ]
   ],
   "groups": [],

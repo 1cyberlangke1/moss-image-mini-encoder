@@ -16,13 +16,11 @@
     "3": {
       "class_type": "MossCLIPLoader",
       "inputs": {
-        "clip_name": "qwen3.5_08b_bf16.safetensors",
+        "clip_name": "qwen3.5_08b_merged_lora.safetensors",
         "type": "moss_image",
-        "adapter": "gemma3-270m-lora_linear.safetensors",
+        "adapter": "qwen3.5-0.8b_projection_lora.safetensors",
         "device": "default",
-        "lora": "none",
-        "student": "D:\\Git_Repository\\moss-image-mini-encoder\\models\\gemma-3-270m-lora",
-        "grid_tokenizer": "D:\\Git_Repository\\moss-image-mini-encoder\\models\\qwen3.5-0.8b\\tokenizer.json"
+        "lora": "none"
       }
     },
     "4": {
@@ -111,7 +109,7 @@
           "9",
           0
         ],
-        "filename_prefix": "moss-lora-gemma"
+        "filename_prefix": "moss-lora-qwen08-merged"
       }
     }
   }
