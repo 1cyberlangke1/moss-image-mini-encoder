@@ -11,7 +11,12 @@ from contextlib import nullcontext
 import folder_paths
 import torch
 
-from .adapter import load_adapter, project_features, to_comfy_taps
+from .adapter import (
+    comfy_tap_permutation,
+    load_adapter,
+    project_features,
+    to_comfy_taps,
+)
 from .lora import apply_text_lora_hooks, load_text_lora
 
 ADAPTER_FOLDER = "moss_encoder_adapters"
@@ -62,6 +67,7 @@ class _ProjectedClip:
             self._loaded = None
             self._taps: list[int] = []
             self._layer_idx: list[int] | None = None
+            self._tap_permutation: list[int] = []
         else:
             loaded = load_adapter(adapter_path)
             self._loaded = loaded
@@ -70,6 +76,7 @@ class _ProjectedClip:
                 self._taps,
                 _find_num_layers(clip),
             )
+            self._tap_permutation = comfy_tap_permutation(self._layer_idx)
         self._lora_pairs, self._lora_scale = (
             load_text_lora(lora_path) if lora_path else ({}, 1.0)
         )
@@ -92,6 +99,16 @@ class _ProjectedClip:
                 f"期望多抽头输出 [B, taps, T, H]，实际 {tuple(cond.shape)}；"
                 "确认 adapter 的 taps 与模型层数匹配"
             )
+        if cond.shape[1] != len(self._tap_permutation):
+            raise ValueError(
+                f"ComfyUI 返回 {int(cond.shape[1])} 个抽头，"
+                f"适配器需要 {len(self._tap_permutation)} 个喵"
+            )
+        # ComfyUI 固定按层号升序拼接抽头；适配器权重按 metadata taps 顺序训练，
+        # 必须先重排再展平，否则各 1024 维特征块会整块错位喵。
+        if self._tap_permutation != list(range(len(self._tap_permutation))):
+            order = torch.tensor(self._tap_permutation, device=cond.device)
+            cond = cond.index_select(1, order)
         batch, n_taps, n_tok, hidden = cond.shape
         feats = cond.permute(0, 2, 1, 3).reshape(batch, n_tok, n_taps * hidden)
         return project_features(self._loaded, feats)

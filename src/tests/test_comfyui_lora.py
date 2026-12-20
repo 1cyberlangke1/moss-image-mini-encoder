@@ -125,3 +125,41 @@ def test_moss_loader_accepts_optional_lora_and_extra_clip_type(
     assert calls == [("gemma.safetensors", "gemma", "default")]
     assert loaded._adapter_path is None
     assert loaded._lora_path == str(lora_path)
+
+
+def test_apply_text_lora_matches_te_lora_prefix_in_nested_comfy_model(
+    tmp_path, monkeypatch
+):
+    """真实 ComfyUI 嵌套路径下，`te_lora.` 键必须匹配到对应线性层喵。"""
+    module = _load_module(monkeypatch)
+    path = tmp_path / "text_lora.safetensors"
+    save_file(
+        {
+            "te_lora.layers.0.linear_attn.in_proj_a.lora_A": torch.ones(2, 4),
+            "te_lora.layers.0.linear_attn.in_proj_a.lora_B": torch.ones(4, 2),
+        },
+        str(path),
+        metadata={"has_te_lora": "true", "lora_rank": "2", "lora_alpha": "4"},
+    )
+    pairs, scale = module.load_text_lora(path)
+    assert scale == pytest.approx(2.0)
+
+    class NestedModel(torch.nn.Module):
+        """模拟 ComfyUI 的 `<encoder>.transformer.model.layers` 层级喵。"""
+
+        def __init__(self) -> None:
+            super().__init__()
+            transformer = torch.nn.Module()
+            transformer.model = torch.nn.Module()
+            transformer.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+            layer = transformer.model.layers[0]
+            layer.linear_attn = torch.nn.Module()
+            layer.linear_attn.in_proj_a = torch.nn.Linear(4, 4, bias=False)
+            layer.linear_attn.in_proj_a.weight.data.zero_()
+            self.transformer = transformer
+
+    model = NestedModel()
+    x = torch.ones(1, 4)
+    with module.apply_text_lora_hooks(model, pairs, scale):
+        actual = model.transformer.model.layers[0].linear_attn.in_proj_a(x)
+    assert torch.equal(actual, torch.full((1, 4), 16.0))

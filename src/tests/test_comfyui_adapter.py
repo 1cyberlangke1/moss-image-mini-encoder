@@ -340,3 +340,46 @@ def test_moss_loader_wraps_merged_clip_with_projection(tmp_path, monkeypatch):
     assert loader_calls == [("merged_comfy.safetensors", "moss_image", "default")]
     assert type(loaded).__name__ == "_ProjectedClip"
     assert loaded._adapter_path == str(adapter_path)
+
+def test_projected_clip_reorders_comfy_ascending_taps_to_adapter_order(
+    tmp_path, monkeypatch
+):
+    """ComfyUI 按层号升序返回抽头，降序 taps 必须在投影前重排回请求顺序喵。"""
+    folder = types.ModuleType("folder_paths")
+    monkeypatch.setitem(sys.modules, "folder_paths", folder)
+    apply_module = importlib.import_module("comfyui_node.apply")
+
+    path = _write_adapter(
+        tmp_path / "descending.safetensors",
+        d_in=12,
+        meta={"format": adapter.ADAPTER_FORMAT, "taps": "0,-2,-4"},
+    )
+    captured = {}
+
+    def fake_project(loaded, feats, *, device=None):
+        """记录投影前的拼接特征并返回占位条件喵。"""
+        captured["feats"] = feats.detach().clone()
+        return feats.new_zeros(feats.shape[0], feats.shape[1], 4096)
+
+    monkeypatch.setattr(apply_module, "project_features", fake_project)
+
+    class FakeClip:
+        """只需提供层数的最小 CLIP 替身喵。"""
+
+        num_layers = 24
+
+    clip = apply_module._ProjectedClip(FakeClip(), str(path), None)
+    assert clip._layer_idx == [0, 23, 21]
+    # ComfyUI 按升序层号返回：layer 0, layer 21, layer 23 三块喵
+    blocks = [
+        torch.full((1, 1, 1, 4), value)
+        for value in (10.0, 20.0, 30.0)
+    ]
+    cond = torch.cat(blocks, dim=1)
+    clip._project(cond)
+    feats = captured["feats"]
+    assert feats.shape == (1, 1, 12)
+    assert torch.equal(feats[0, 0, 0:4], torch.full((4,), 10.0))   # tap 0 → layer 0
+    assert torch.equal(feats[0, 0, 4:8], torch.full((4,), 30.0))   # tap -2 → layer 23
+    assert torch.equal(feats[0, 0, 8:12], torch.full((4,), 20.0))  # tap -4 → layer 21
+

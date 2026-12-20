@@ -66,6 +66,31 @@ def to_comfy_taps(taps: list[int], num_layers: int) -> list[int]:
     return [num_layers + 1 + tap if tap < 0 else tap for tap in taps]
 
 
+def comfy_tap_permutation(layer_idx: list[int]) -> list[int]:
+    """把 ComfyUI 升序返回的多抽头重排成适配器请求顺序喵。
+
+    ComfyUI 的 `intermediate_output` 列表按层号从小到大遍历并追加结果，
+    不保留请求列表的顺序；适配器的权重列则按 metadata 里的 taps 顺序训练喵。
+
+    输入:
+        layer_idx: `to_comfy_taps` 换算后的 ComfyUI 抽头下标，保持适配器请求顺序喵。
+    输出:
+        可直接用于 `cond.index_select(1, order)` 的置换下标喵。
+    预期:
+        请求顺序已经升序时返回恒等置换；重复下标会让 ComfyUI 去重导致少块，
+        直接抛出 ValueError 避免静默错位喵。
+    """
+    if len(set(layer_idx)) != len(layer_idx):
+        raise ValueError(f"taps 换算后存在重复下标：{layer_idx}喵")
+    sorted_positions = sorted(
+        range(len(layer_idx)), key=lambda position: layer_idx[position]
+    )
+    order = [0] * len(layer_idx)
+    for returned_position, requested_position in enumerate(sorted_positions):
+        order[requested_position] = returned_position
+    return order
+
+
 def load_adapter(path: str | Path) -> dict:
     """读适配器并校验（按文件 mtime + 大小缓存，命中时不再读盘）。
 

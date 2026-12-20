@@ -35,12 +35,17 @@ def lora_choices() -> list[str]:
 
 
 def _normalize_module_name(name: str) -> str:
-    """去掉 PEFT 包装前缀和参数后缀，返回模块相对名喵。"""
+    """去掉 PEFT/导出包装前缀和参数后缀，返回模块相对名喵。
+
+    训练导出的紧凑文件使用 `te_lora.layers...` 键名，而 ComfyUI 实际模块路径
+    形如 `<encoder>.transformer.model.layers...`；先剥掉 `te_lora.` 才能按
+    `layers...` 后缀与真实模块对齐喵。
+    """
     for marker in (".lora_A", ".lora_B"):
         if marker in name:
             name = name.split(marker, 1)[0]
             break
-    for prefix in ("base_model.model.", "base_model.", "model."):
+    for prefix in ("te_lora.", "base_model.model.", "base_model.", "model."):
         if name.startswith(prefix):
             name = name[len(prefix):]
             break
